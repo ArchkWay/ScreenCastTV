@@ -35,10 +35,7 @@ class FilesActivity : Activity() {
         list = findViewById(R.id.fileList)
         empty = findViewById(R.id.emptyText)
         buildFolderButtons()
-        list.setOnItemClickListener { _, _, position, _ ->
-            lastIndex = position
-            openFile(items[position])
-        }
+        list.itemsCanFocus = true
         list.setOnItemSelectedListener(object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 lastIndex = position
@@ -46,12 +43,6 @@ class FilesActivity : Activity() {
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         })
-        list.setOnItemLongClickListener { _, _, position, _ ->
-            lastIndex = position
-            confirmDeleteOne()
-            true
-        }
-        findViewById<Button>(R.id.deleteFileButton).setOnClickListener { confirmDeleteOne() }
         findViewById<Button>(R.id.deleteAllButton).setOnClickListener { confirmDeleteAll() }
         if (!hasStoragePermission()) {
             requestStoragePermission()
@@ -125,6 +116,14 @@ class FilesActivity : Activity() {
                 view.findViewById<TextView>(R.id.fileName).text = item.name
                 view.findViewById<TextView>(R.id.fileMeta).text =
                     getString(R.string.files_meta, FilesCatalog.formatSize(item.sizeBytes), item.folderTitle)
+                view.findViewById<View>(R.id.fileInfo).setOnClickListener {
+                    lastIndex = position
+                    openFile(item)
+                }
+                view.findViewById<Button>(R.id.deleteFileButton).setOnClickListener {
+                    lastIndex = position
+                    confirmDeleteOne(item)
+                }
                 return view
             }
         }
@@ -144,25 +143,7 @@ class FilesActivity : Activity() {
         }
     }
 
-    private fun currentItem(): TvFile? {
-        val index = when {
-            lastIndex in items.indices -> lastIndex
-            list.selectedItemPosition in items.indices -> list.selectedItemPosition
-            else -> AdapterView.INVALID_POSITION
-        }
-        return items.getOrNull(index)
-    }
-
-    private fun confirmDeleteOne() {
-        val item = currentItem()
-        if (item == null) {
-            Toast.makeText(
-                this,
-                if (items.isEmpty()) R.string.files_delete_empty else R.string.files_delete_pick,
-                Toast.LENGTH_SHORT,
-            ).show()
-            return
-        }
+    private fun confirmDeleteOne(item: TvFile) {
         confirm(
             getString(R.string.files_delete_one_title),
             getString(R.string.files_delete_one_message, item.name),

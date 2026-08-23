@@ -12,7 +12,7 @@
     <string name="ip_unknown">Нет сети</string>
     <string name="files_button">Файлы с компьютера</string>
     <string name="files_title">Файлы с компьютера</string>
-    <string name="files_hint">OK — открыть, Назад — выйти. Удалить — выбранный файл или всю папку.</string>
+    <string name="files_hint">OK — открыть файл, вправо — удалить его. Назад — выйти.</string>
     <string name="files_space">Свободно %1$s из %2$s</string>
     <string name="files_space_unknown">Место на ТВ неизвестно</string>
     <string name="files_empty">В этой папке пока пусто</string>
@@ -35,7 +35,6 @@
     <string name="files_delete_one_message">«%1$s» пропадёт с телевизора.</string>
     <string name="files_delete_all_title">Удалить все?</string>
     <string name="files_delete_all_message">В папке «%1$s» будет удалено файлов: %2$d.</string>
-    <string name="files_delete_pick">Сначала выберите файл в списке</string>
     <string name="files_delete_empty">В этой папке нечего удалять</string>
     <string name="files_deleted_one">Удалено: %1$s</string>
     <string name="files_deleted_all">Удалено файлов: %1$d</string>

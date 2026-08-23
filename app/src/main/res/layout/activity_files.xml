@@ -55,7 +55,7 @@
             android:layout_height="match_parent"
             android:divider="@color/accent"
             android:dividerHeight="0dp"
-            android:listSelector="@drawable/tv_list_selector" />
+            android:listSelector="@android:color/transparent" />
 
         <TextView
             android:id="@+id/emptyText"
@@ -68,43 +68,20 @@
             android:visibility="gone" />
     </FrameLayout>
 
-    <LinearLayout
-        android:layout_width="match_parent"
+    <Button
+        android:id="@+id/deleteAllButton"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/deleteFileButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="@drawable/tv_button_danger"
-            android:focusable="true"
-            android:focusableInTouchMode="true"
-            android:paddingStart="28dp"
-            android:paddingTop="14dp"
-            android:paddingEnd="28dp"
-            android:paddingBottom="14dp"
-            android:text="@string/files_delete"
-            android:textAllCaps="false"
-            android:textColor="@color/text"
-            android:textSize="18sp" />
-
-        <Button
-            android:id="@+id/deleteAllButton"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="16dp"
-            android:background="@drawable/tv_button_danger"
-            android:focusable="true"
-            android:focusableInTouchMode="true"
-            android:paddingStart="28dp"
-            android:paddingTop="14dp"
-            android:paddingEnd="28dp"
-            android:paddingBottom="14dp"
-            android:text="@string/files_delete_all"
-            android:textAllCaps="false"
-            android:textColor="@color/text"
-            android:textSize="18sp" />
-    </LinearLayout>
+        android:background="@drawable/tv_button_danger"
+        android:focusable="true"
+        android:focusableInTouchMode="true"
+        android:paddingStart="28dp"
+        android:paddingTop="14dp"
+        android:paddingEnd="28dp"
+        android:paddingBottom="14dp"
+        android:text="@string/files_delete_all"
+        android:textAllCaps="false"
+        android:textColor="@color/text"
+        android:textSize="18sp" />
 </LinearLayout>
