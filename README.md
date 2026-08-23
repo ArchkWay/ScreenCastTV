@@ -27,8 +27,6 @@
 windows-sender\build_exe.bat
 ```
 
-Результат: `сборки\Windows\ScreenCastTV.exe`.
-
 FFmpeg и ADB при первом запуске скачиваются в `%LOCALAPPDATA%\ScreenCastTV`.
 
 Или без сборки exe:
