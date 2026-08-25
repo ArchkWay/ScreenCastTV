@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -12,8 +13,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, ttk, messagebox
@@ -21,7 +24,9 @@ from tkinter import filedialog, ttk, messagebox
 STREAM_PORT = 4789
 DISCOVERY_PORT = 4791
 AUDIO_UDP_PORT = 4792
+MEDIA_PORT = 4793
 MAGIC = "SC01"
+MAGIC_PC = "SCPC"
 CREATE_NO_WINDOW = 0x08000000
 FFMPEG_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 ADB_ZIP = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
@@ -67,7 +72,7 @@ def list_item_ip(item: str) -> str | None:
 
 
 def load_settings() -> dict:
-    empty: dict = {"last_ip": "", "tvs": []}
+    empty: dict = {"last_ip": "", "tvs": [], "share_dir": ""}
     if not SETTINGS_FILE.exists():
         return empty
     try:
@@ -90,12 +95,13 @@ def load_settings() -> dict:
         name = str(item.get("name") or "ТВ").strip() or "ТВ"
         tvs.append({"ip": ip, "name": name, "port": port})
     last_ip = normalize_tv_ip(str(data.get("last_ip") or "")) or ""
-    return {"last_ip": last_ip, "tvs": tvs}
+    share_dir = str(data.get("share_dir") or "").strip()
+    return {"last_ip": last_ip, "tvs": tvs, "share_dir": share_dir}
 
 
-def write_settings(last_ip: str, tvs: list[dict]) -> None:
+def write_settings(last_ip: str, tvs: list[dict], share_dir: str = "") -> None:
     APP_DIR.mkdir(parents=True, exist_ok=True)
-    payload = {"last_ip": last_ip, "tvs": tvs}
+    payload = {"last_ip": last_ip, "tvs": tvs, "share_dir": share_dir}
     tmp = SETTINGS_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(SETTINGS_FILE)
@@ -644,6 +650,341 @@ def push_files_to_tv(ip: str, files: list[Path], dest_label: str, log, on_progre
     return ok
 
 
+VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".ts", ".m4v", ".3gp"}
+AUDIO_EXTS = {".mp3", ".flac", ".aac", ".wav", ".m4a", ".ogg", ".wma"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/x-m4v",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".avi": "video/x-msvideo",
+    ".mov": "video/quicktime",
+    ".ts": "video/mp2t",
+    ".3gp": "video/3gpp",
+    ".mp3": "audio/mpeg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".wma": "audio/x-ms-wma",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
+
+
+def media_kind(path: Path) -> str | None:
+    suffix = path.suffix.lower()
+    if suffix in VIDEO_EXTS:
+        return "video"
+    if suffix in AUDIO_EXTS:
+        return "audio"
+    if suffix in IMAGE_EXTS:
+        return "image"
+    return None
+
+
+def media_key(path: Path) -> str:
+    raw = str(path).lower().encode("utf-8", errors="replace")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def scan_playable(folder: Path, limit: int = 800) -> list[Path]:
+    """Фильмы и музыка. Фото не отдаём — на ТВ их отсекает тумблер."""
+    allowed = VIDEO_EXTS | AUDIO_EXTS
+    found: list[Path] = []
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = [item for item in dirs if not item.startswith(".")][:40]
+        for name in names:
+            if name.startswith("."):
+                continue
+            path = Path(root) / name
+            if path.suffix.lower() not in allowed:
+                continue
+            found.append(path)
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def local_ip_for(target: str) -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect((target, 9))
+        return sock.getsockname()[0]
+    except Exception:
+        return ""
+    finally:
+        sock.close()
+
+
+def parse_byte_range(header: str, size: int) -> tuple[int, int] | None:
+    text = (header or "").strip().lower()
+    if not text.startswith("bytes="):
+        return None
+    spec = text[len("bytes="):].split(",")[0].strip()
+    if "-" not in spec:
+        return None
+    first, _, last = spec.partition("-")
+    try:
+        if not first:
+            tail = int(last)
+            if tail <= 0:
+                return None
+            return max(0, size - tail), size - 1
+        start = int(first)
+        end = int(last) if last else size - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= size:
+        return None
+    return start, min(end, size - 1)
+
+
+class MediaLibrary:
+    """Файлы, которые ТВ может смотреть по сети, без копирования."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.folder: Path | None = None
+        self.items: dict[str, Path] = {}
+        self.extra: dict[str, Path] = {}
+
+    def set_folder(self, folder: Path | None) -> int:
+        found: dict[str, Path] = {}
+        if folder and folder.is_dir():
+            for path in scan_playable(folder):
+                found[media_key(path)] = path
+        with self.lock:
+            self.folder = folder
+            self.items = found
+            return len(found)
+
+    def rescan(self) -> int:
+        return self.set_folder(self.folder)
+
+    def share_file(self, path: Path) -> str:
+        key = media_key(path)
+        with self.lock:
+            self.extra[key] = path
+        return key + path.suffix.lower()
+
+    def resolve(self, request: str) -> Path | None:
+        key = request.split(".")[0].strip()
+        with self.lock:
+            return self.items.get(key) or self.extra.get(key)
+
+    def listing(self) -> list[dict]:
+        with self.lock:
+            merged = dict(self.items)
+            for key, path in self.extra.items():
+                merged.setdefault(key, path)
+        result = []
+        for key, path in merged.items():
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            result.append({
+                "id": key + path.suffix.lower(),
+                "name": path.name,
+                "size": size,
+                "kind": media_kind(path) or "other",
+            })
+        result.sort(key=lambda item: item["name"].lower())
+        return result
+
+
+def media_port_taken() -> bool:
+    """На Windows два процесса могут сесть на один порт, и ТВ возьмёт файлы у случайного."""
+    try:
+        with socket.create_connection(("127.0.0.1", MEDIA_PORT), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+class MediaHttpServer(ThreadingHTTPServer):
+    daemon_threads = True
+    library: MediaLibrary
+    pc_name: str
+
+    def handle_error(self, request, client_address) -> None:
+        error = sys.exc_info()[1]
+        quiet = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)
+        if isinstance(error, quiet):
+            return  # плеер обрывает соединение при каждой перемотке
+        super().handle_error(request, client_address)
+
+
+class MediaRequestHandler(BaseHTTPRequestHandler):
+    server_version = "ScreenCastTV"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args) -> None:  # без шума в консоли
+        pass
+
+    def do_HEAD(self) -> None:
+        self.handle_request(head_only=True)
+
+    def do_GET(self) -> None:
+        self.handle_request(head_only=False)
+
+    def handle_request(self, head_only: bool) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        server: MediaHttpServer = self.server  # type: ignore[assignment]
+        if path in ("/", "/ping"):
+            self.send_json({"name": server.pc_name, "ok": True}, head_only)
+        elif path == "/list":
+            self.send_json({"name": server.pc_name, "files": server.library.listing()}, head_only)
+        elif path.startswith("/file/"):
+            self.send_media(path[len("/file/"):], head_only)
+        else:
+            self.send_error(404)
+
+    def send_json(self, payload: dict, head_only: bool) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def send_media(self, request: str, head_only: bool) -> None:
+        server: MediaHttpServer = self.server  # type: ignore[assignment]
+        target = server.library.resolve(urllib.parse.unquote(request))
+        if target is None or not target.is_file():
+            self.send_error(404)
+            return
+        size = target.stat().st_size
+        status = 200
+        start, end = 0, max(size - 1, 0)
+        if self.headers.get("Range"):
+            span = parse_byte_range(self.headers.get("Range", ""), size)
+            if span is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end = span
+            status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", MEDIA_TYPES.get(target.suffix.lower(), "application/octet-stream"))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            with target.open("rb") as handle:
+                handle.seek(start)
+                left = length
+                while left > 0:
+                    chunk = handle.read(min(256 * 1024, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except OSError:
+            pass  # плеер часто обрывает соединение при перемотке
+
+
+class MediaService:
+    """HTTP-раздача файлов плюс объявление компьютера в сети."""
+
+    def __init__(self, library: MediaLibrary, pc_name: str, targets) -> None:
+        self.library = library
+        self.pc_name = pc_name
+        self.targets = targets
+        self.httpd: MediaHttpServer | None = None
+        self.stop_event = threading.Event()
+
+    @property
+    def running(self) -> bool:
+        return self.httpd is not None
+
+    def start(self) -> int | None:
+        if self.httpd is not None:
+            return MEDIA_PORT
+        if media_port_taken():
+            return None
+        try:
+            httpd = MediaHttpServer(("", MEDIA_PORT), MediaRequestHandler)
+        except OSError:
+            return None
+        httpd.library = self.library
+        httpd.pc_name = self.pc_name
+        self.httpd = httpd
+        self.stop_event.clear()
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self._announce_loop, daemon=True).start()
+        return MEDIA_PORT
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        httpd, self.httpd = self.httpd, None
+        if httpd is not None:
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    def _announce_loop(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        except OSError:
+            pass
+        while not self.stop_event.is_set():
+            hosts = list(self.targets() or [])
+            for host in hosts:
+                self._send(sock, host, local_ip_for(host))
+            self._send(sock, "255.255.255.255", local_ip_for("8.8.8.8"))
+            self.stop_event.wait(2.0)
+        sock.close()
+
+    def _send(self, sock: socket.socket, host: str, source_ip: str) -> None:
+        if not source_ip:
+            return
+        payload = f"{MAGIC_PC}|{source_ip}|{MEDIA_PORT}|{self.pc_name}".encode("utf-8")
+        try:
+            sock.sendto(payload, (host, DISCOVERY_PORT))
+        except OSError:
+            pass
+
+
+def open_on_tv(ip: str, url: str, title: str, pc_ip: str, log, size: int = 0) -> bool:
+    """Просит ТВ открыть файл прямо сейчас."""
+    ready = ensure_tv_adb(ip, log)
+    if ready is None:
+        return False
+    adb, serial = ready
+    result = adb_run(
+        adb,
+        [
+            "-s", serial, "shell", "am", "start",
+            "-n", TV_ACTIVITY,
+            "--es", "sc_play_url", url,
+            "--es", "sc_play_title", title,
+            "--el", "sc_play_size", str(max(size, 0)),
+            "--es", "sc_pc_host", pc_ip,
+            "--ei", "sc_pc_port", str(MEDIA_PORT),
+        ],
+        timeout=25,
+    )
+    out = ((result.stdout or "") + (result.stderr or "")).strip()
+    if out:
+        log(out)
+    return result.returncode == 0 and "error" not in out.lower()
+
+
 def run_ffmpeg_info(ffmpeg: Path, args: list[str]) -> str:
     r = subprocess.run(
         [str(ffmpeg), "-hide_banner", *args],
@@ -862,8 +1203,9 @@ class App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("ScreenCast — трансляция на ТВ")
-        self.root.geometry("720x640")
-        self.root.minsize(600, 560)
+        self.root.geometry("880x920")
+        self.root.minsize(720, 560)
+        self.root.resizable(True, True)
         self.process: subprocess.Popen | None = None
         self.audio_stop = threading.Event()
         self.running = False
@@ -873,9 +1215,12 @@ class App:
         self._space_job: str | None = None
         self.tvs: dict[str, dict] = {}
         self.last_ip = ""
+        self.share_dir = ""
         self._syncing_list = False
         self.ffmpeg: Path | None = find_ffmpeg()
         self._load_saved_tvs()
+        self.library = MediaLibrary()
+        self.media = MediaService(self.library, socket.gethostname(), self.tv_targets)
 
         bg = "#0d1117"
         fg = "#e6edf3"
@@ -904,24 +1249,39 @@ class App:
             darkcolor=accent,
         )
 
-        pad = ttk.Frame(root)
-        pad.pack(fill=tk.BOTH, expand=True, padx=18, pady=16)
+        shell = ttk.Frame(root)
+        shell.pack(fill=tk.BOTH, expand=True)
+        self._scroll = tk.Canvas(shell, bg=bg, highlightthickness=0, borderwidth=0)
+        scroll_bar = ttk.Scrollbar(shell, orient=tk.VERTICAL, command=self._scroll.yview)
+        self._scroll.configure(yscrollcommand=scroll_bar.set)
+        scroll_bar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._scroll.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        ttk.Label(pad, text="Трансляция экрана на ТВ", style="Title.TLabel").pack(anchor="w")
+        pad = ttk.Frame(self._scroll)
+        self._pad = pad
+        self._pad_id = self._scroll.create_window((0, 0), window=pad, anchor="nw")
+        pad.bind("<Configure>", lambda _e: self._sync_scroll())
+        self._scroll.bind("<Configure>", self._on_window_stretch)
+        self.root.bind("<MouseWheel>", self._on_mousewheel)
+
+        inner = ttk.Frame(pad)
+        inner.pack(fill=tk.BOTH, expand=True, padx=18, pady=16)
+
+        ttk.Label(inner, text="Трансляция экрана на ТВ", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
-            pad,
+            inner,
             text="Если на ТВ ещё нет приложения — программа поставит его сама (нужна отладка по сети).",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(4, 14))
 
-        ttk.Label(pad, text="Телевизоры").pack(anchor="w")
+        ttk.Label(inner, text="Телевизоры").pack(anchor="w")
         ttk.Label(
-            pad,
+            inner,
             text="Адреса запоминаются. Если ТВ сейчас не в сети — подключитесь по сохранённому IP.",
             style="Muted.TLabel",
         ).pack(anchor="w")
         self.listbox = tk.Listbox(
-            pad,
+            inner,
             height=5,
             bg="#161b22",
             fg=fg,
@@ -931,14 +1291,14 @@ class App:
             highlightbackground="#30363d",
             font=("Segoe UI", 11),
         )
-        self.listbox.pack(fill=tk.X, pady=(4, 10))
+        self.listbox.pack(fill=tk.BOTH, expand=True, pady=(4, 10))
         self.listbox.bind("<<ListboxSelect>>", self.on_tv_selected)
 
-        row = ttk.Frame(pad)
+        row = ttk.Frame(inner)
         row.pack(fill=tk.X, pady=(0, 10))
         ttk.Label(row, text="IP вручную:").pack(side=tk.LEFT)
         self.ip_var = tk.StringVar(value=self.last_ip)
-        ttk.Entry(row, textvariable=self.ip_var, width=22).pack(side=tk.LEFT, padx=8)
+        ttk.Entry(row, textvariable=self.ip_var, width=22).pack(side=tk.LEFT, padx=8, fill=tk.X, expand=True)
         ttk.Button(row, text="Запомнить", command=self.save_typed_ip).pack(side=tk.LEFT)
         ttk.Label(row, text="Папка на ТВ:").pack(side=tk.LEFT, padx=(16, 0))
         self.folder_var = tk.StringVar(value="Загрузки")
@@ -951,7 +1311,7 @@ class App:
         ).pack(side=tk.LEFT, padx=8)
 
         self.drop_hint = tk.Label(
-            pad,
+            inner,
             text="Перетащите файлы сюда — скопируются на ТВ  ·  или кнопка «Скопировать файл»",
             bg="#161b22",
             fg=muted,
@@ -962,34 +1322,43 @@ class App:
         )
         self.drop_hint.pack(fill=tk.X, pady=(0, 4))
         self.space_var = tk.StringVar(value="Место на ТВ: —")
-        ttk.Label(pad, textvariable=self.space_var, style="Muted.TLabel").pack(anchor="w", pady=(0, 10))
+        ttk.Label(inner, textvariable=self.space_var, style="Muted.TLabel").pack(anchor="w", pady=(0, 10))
 
-        ttk.Label(pad, text="Качество").pack(anchor="w")
+        ttk.Label(inner, text="Смотреть с компьютера без копирования").pack(anchor="w")
+        share_row = ttk.Frame(inner)
+        share_row.pack(fill=tk.X, pady=(4, 2))
+        ttk.Button(share_row, text="Папка с фильмами", command=self.pick_share_dir).pack(side=tk.LEFT)
+        ttk.Button(share_row, text="Смотреть на ТВ", command=self.pick_and_open_on_tv).pack(side=tk.LEFT, padx=8)
+        ttk.Button(share_row, text="Обновить папку", command=self.rescan_share_dir).pack(side=tk.LEFT)
+        self.share_var = tk.StringVar(value="Папка не выбрана")
+        ttk.Label(inner, textvariable=self.share_var, style="Muted.TLabel").pack(anchor="w", pady=(0, 10))
+
+        ttk.Label(inner, text="Качество").pack(anchor="w")
         self.preset_var = tk.StringVar(value="Плавное — 1080p 60 кадр/с")
         ttk.Combobox(
-            pad,
+            inner,
             textvariable=self.preset_var,
             values=list(PRESETS.keys()),
             state="readonly",
         ).pack(fill=tk.X, pady=(4, 10))
 
         self.audio_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(pad, text="Звук компьютера на ТВ", variable=self.audio_var).pack(anchor="w")
+        ttk.Checkbutton(inner, text="Звук компьютера на ТВ", variable=self.audio_var).pack(anchor="w")
         self.install_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
-            pad,
+            inner,
             text="Поставить приложение на ТВ перед трансляцией",
             variable=self.install_var,
         ).pack(anchor="w")
         ttk.Label(
-            pad,
+            inner,
             text="Широкий монитор не растягивается: на ТВ будут чёрные полосы сверху и снизу.",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
-        btns = ttk.Frame(pad)
+        btns = ttk.Frame(inner)
         btns.pack(fill=tk.X, pady=12)
-        self.start_btn = ttk.Button(btns, text="Начать трансляцию", command=self.toggle)
+        self.start_btn = ttk.Button(btns, text="Подключить ТВ", command=self.toggle)
         self.start_btn.pack(side=tk.LEFT)
         ttk.Button(btns, text="Обновить список ТВ", command=self.refresh_label).pack(side=tk.LEFT, padx=8)
         self.push_btn = ttk.Button(btns, text="Скопировать файл на ТВ", command=self.pick_and_push)
@@ -997,21 +1366,21 @@ class App:
         ttk.Button(btns, text="Забыть ТВ", command=self.forget_selected).pack(side=tk.LEFT, padx=8)
 
         self.status_var = tk.StringVar(value="Ожидание телевизора…")
-        ttk.Label(pad, textvariable=self.status_var).pack(anchor="w", pady=(0, 4))
+        ttk.Label(inner, textvariable=self.status_var).pack(anchor="w", pady=(0, 4))
         self.progress_var = tk.DoubleVar(value=0)
         self.progress_text = tk.StringVar(value="")
         self.progress_bar = ttk.Progressbar(
-            pad,
+            inner,
             variable=self.progress_var,
             maximum=100,
             style="Copy.Horizontal.TProgressbar",
         )
         self.progress_bar.pack(fill=tk.X, pady=(0, 2))
-        ttk.Label(pad, textvariable=self.progress_text, style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(inner, textvariable=self.progress_text, style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
 
         self.log = tk.Text(
-            pad,
-            height=10,
+            inner,
+            height=8,
             bg="#161b22",
             fg="#9cdcfe",
             relief=tk.FLAT,
@@ -1021,11 +1390,14 @@ class App:
         )
         self.log.pack(fill=tk.BOTH, expand=True)
         self.log.configure(state=tk.DISABLED)
+        self.root.after(0, self._fit_window)
 
         self.refresh_label()
         threading.Thread(target=self.discovery_loop, daemon=True).start()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(200, self._enable_file_drop)
+        self.root.after(300, self.apply_share_dir)
+        self.root.after(500, self.start_media_service)
         self.root.after(800, self.refresh_tv_space)
         self._tick_tv_space()
         self.ip_var.trace_add("write", lambda *_: self.schedule_tv_space())
@@ -1043,6 +1415,33 @@ class App:
         if self.tvs:
             self.append("Сохранённые ТВ: " + ", ".join(sorted(self.tvs)))
 
+    def _fit_window(self) -> None:
+        self.root.update_idletasks()
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        need_w = max(self._pad.winfo_reqwidth() + 36, 860)
+        need_h = max(self._pad.winfo_reqheight() + 48, 860)
+        width = min(need_w, max(800, screen_w - 60))
+        height = min(need_h, max(700, screen_h - 80))
+        self.root.geometry(f"{width}x{height}")
+        self._on_window_stretch()
+
+    def _sync_scroll(self) -> None:
+        self._scroll.configure(scrollregion=self._scroll.bbox("all"))
+
+    def _on_window_stretch(self, _event=None) -> None:
+        width = max(self._scroll.winfo_width(), 1)
+        height = max(self._scroll.winfo_height(), 1)
+        needed = max(self._pad.winfo_reqheight(), 1)
+        self._scroll.itemconfigure(self._pad_id, width=width, height=max(needed, height))
+        self._sync_scroll()
+
+    def _on_mousewheel(self, event) -> None:
+        widget = self.root.winfo_containing(event.x_root, event.y_root)
+        if widget in (self.log, self.listbox):
+            return
+        self._scroll.yview_scroll(int(-event.delta / 120), "units")
+
     def append(self, line: str) -> None:
         def _():
             self.log.configure(state=tk.NORMAL)
@@ -1055,6 +1454,7 @@ class App:
     def _load_saved_tvs(self) -> None:
         settings = load_settings()
         self.last_ip = settings["last_ip"]
+        self.share_dir = settings.get("share_dir") or ""
         for item in settings["tvs"]:
             self.tvs[item["ip"]] = {
                 "name": item["name"],
@@ -1069,7 +1469,7 @@ class App:
             for ip, info in sorted(self.tvs.items())
             if info.get("saved")
         ]
-        write_settings(self.last_ip, tvs)
+        write_settings(self.last_ip, tvs, self.share_dir)
 
     def remember_tv(self, ip: str, name: str | None = None, port: int | None = None) -> str | None:
         host = normalize_tv_ip(ip)
@@ -1280,6 +1680,98 @@ class App:
         self.root.after(0, self.refresh_label)
         return ip
 
+    def tv_targets(self) -> list[str]:
+        hosts = list(self.tvs.keys())
+        var = getattr(self, "ip_var", None)
+        typed = normalize_tv_ip(var.get()) if var is not None else None
+        if typed and typed not in hosts:
+            hosts.append(typed)
+        return hosts
+
+    def start_media_service(self) -> None:
+        if self.media.start() is None:
+            self.append(f"Порт {MEDIA_PORT} занят — просмотр по сети не заработает.")
+            return
+        self.append(
+            f"Файлы отдаются телевизору на порту {MEDIA_PORT}. "
+            "Если Windows спросит про доступ в сеть — разрешите."
+        )
+
+    def pick_share_dir(self) -> None:
+        folder = filedialog.askdirectory(title="Папка с фильмами для просмотра по сети")
+        if not folder:
+            return
+        self.share_dir = folder
+        self._save_settings()
+        self.apply_share_dir()
+
+    def rescan_share_dir(self) -> None:
+        if not self.share_dir:
+            self.pick_share_dir()
+            return
+        self.apply_share_dir()
+
+    def apply_share_dir(self) -> None:
+        folder = Path(self.share_dir) if self.share_dir else None
+        if folder is not None and not folder.is_dir():
+            self.share_var.set(f"Папка исчезла: {folder}")
+            self.library.set_folder(None)
+            return
+        count = self.library.set_folder(folder)
+        if folder is None:
+            self.share_var.set("Папка не выбрана — на ТВ список будет пустым")
+            return
+        videos = sum(1 for item in self.library.listing() if item["kind"] == "video")
+        audio = count - videos
+        self.share_var.set(f"{folder}  ·  видео: {videos}  ·  аудио: {audio}")
+        self.append(f"Смотреть по сети можно: {folder} (видео: {videos}, аудио: {audio})")
+
+    def pick_and_open_on_tv(self) -> None:
+        path = filedialog.askopenfilename(title="Что показать на телевизоре")
+        if path:
+            self.open_file_on_tv(Path(path))
+
+    def open_file_on_tv(self, file: Path) -> None:
+        if media_kind(file) is None:
+            messagebox.showinfo("Просмотр", "Это не видео, музыка и не фото.")
+            return
+        ip = self.use_selected_ip()
+        if not ip:
+            messagebox.showwarning("Нет ТВ", "Введите IP телевизора или дождитесь его в списке.")
+            return
+        if not self.media.running and self.media.start() is None:
+            messagebox.showerror("Просмотр", f"Порт {MEDIA_PORT} занят другой программой.")
+            return
+        pc_ip = local_ip_for(ip)
+        if not pc_ip:
+            messagebox.showerror("Просмотр", "Не вижу своей сети. Проверьте подключение.")
+            return
+        file_id = self.library.share_file(file)
+        url = f"http://{pc_ip}:{MEDIA_PORT}/file/{file_id}"
+        self.status_var.set(f"Открываю на ТВ: {file.name}")
+        self.append(f"Смотреть на ТВ: {file.name}")
+        threading.Thread(
+            target=self._open_on_tv,
+            args=(ip, url, file.name, file.stat().st_size),
+            daemon=True,
+        ).start()
+
+    def _open_on_tv(self, ip: str, url: str, title: str, size: int) -> None:
+        pc_ip = local_ip_for(ip)
+        ok = open_on_tv(ip, url, title, pc_ip, self.append, size=size)
+
+        def done() -> None:
+            if ok:
+                self.status_var.set(f"На ТВ играет: {title}")
+            else:
+                self.status_var.set("ТВ не открыл файл")
+                messagebox.showerror(
+                    "Просмотр",
+                    "Телевизор не ответил. Проверьте отладку по сети и что приложение установлено.",
+                )
+
+        self.root.after(0, done)
+
     def pick_and_push(self) -> None:
         if self.copying:
             return
@@ -1351,7 +1843,7 @@ class App:
         if not hasattr(self.root, "drop_target_register"):
             self.append("Перетаскивание недоступно — нужен пакет tkinterdnd2.")
             return
-        widgets = [self.root, self.drop_hint, self.log, self.listbox]
+        widgets = [self.root, self._scroll, self._pad, self.drop_hint, self.log, self.listbox]
         for widget in widgets:
             try:
                 widget.drop_target_register(DND_FILES)
@@ -1515,7 +2007,7 @@ class App:
         finally:
             self.running = False
             self.process = None
-            self.root.after(0, lambda: self.start_btn.configure(text="Начать трансляцию"))
+            self.root.after(0, lambda: self.start_btn.configure(text="Подключить ТВ"))
             self.root.after(0, lambda: self.status_var.set("Трансляция остановлена"))
 
     def pump_stderr(self, proc: subprocess.Popen) -> None:
@@ -1536,12 +2028,13 @@ class App:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        self.start_btn.configure(text="Начать трансляцию")
+        self.start_btn.configure(text="Подключить ТВ")
         self.status_var.set("Трансляция остановлена")
 
     def on_close(self) -> None:
         self.remember_tv(self.ip_var.get() or self.last_ip)
         self.stop_stream()
+        self.media.stop()
         self.root.destroy()
 
 

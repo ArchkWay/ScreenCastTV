@@ -57,17 +57,56 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.filesButton).setOnClickListener {
             startActivity(Intent(this@MainActivity, FilesActivity::class.java))
         }
+        findViewById<Button>(R.id.pcFilesButton).setOnClickListener {
+            startActivity(Intent(this@MainActivity, PcFilesActivity::class.java))
+        }
         streamButton.post { streamButton.requestFocus() }
 
         val ips = NetworkUtil.allIpv4()
         ipText.text = if (ips.isEmpty()) getString(R.string.ip_unknown) else ips.joinToString("   ")
         showHome()
         showSpace()
+        handleRequest(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleRequest(intent)
     }
 
     override fun onResume() {
         super.onResume()
         showSpace()
+    }
+
+    /** Компьютер может через ADB попросить открыть файл или список сразу. */
+    private fun handleRequest(request: Intent?) {
+        if (request == null) return
+        val host = request.getStringExtra(EXTRA_PC_HOST)
+        if (!host.isNullOrBlank()) {
+            val port = request.getIntExtra(EXTRA_PC_PORT, CastPorts.MEDIA)
+            val name = request.getStringExtra(EXTRA_PC_NAME) ?: host
+            PcFinder(this).remember(PcServer(host, port, name))
+        }
+        val url = request.getStringExtra(EXTRA_PLAY_URL)
+        val title = request.getStringExtra(EXTRA_PLAY_TITLE)
+        val size = request.getLongExtra(EXTRA_PLAY_SIZE, 0L)
+        request.removeExtra(EXTRA_PLAY_URL)
+        if (!url.isNullOrBlank()) {
+            stopListening()
+            startActivity(
+                Intent(this, FileViewActivity::class.java)
+                    .putExtra(FileViewActivity.EXTRA_URL, url)
+                    .putExtra(FileViewActivity.EXTRA_TITLE, title ?: "")
+                    .putExtra(FileViewActivity.EXTRA_SIZE, size),
+            )
+            return
+        }
+        if (request.getBooleanExtra(EXTRA_OPEN_PC, false)) {
+            request.removeExtra(EXTRA_OPEN_PC)
+            startActivity(Intent(this, PcFilesActivity::class.java))
+        }
     }
 
     private fun showSpace() {
@@ -252,4 +291,14 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     private fun getColorCompat(id: Int): Int =
         if (android.os.Build.VERSION.SDK_INT >= 23) getColor(id) else resources.getColor(id)
+
+    companion object {
+        private const val EXTRA_PLAY_URL = "sc_play_url"
+        private const val EXTRA_PLAY_TITLE = "sc_play_title"
+        private const val EXTRA_PLAY_SIZE = "sc_play_size"
+        private const val EXTRA_PC_HOST = "sc_pc_host"
+        private const val EXTRA_PC_PORT = "sc_pc_port"
+        private const val EXTRA_PC_NAME = "sc_pc_name"
+        private const val EXTRA_OPEN_PC = "sc_open_pc"
+    }
 }

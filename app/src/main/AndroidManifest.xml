@@ -54,6 +54,11 @@
             android:screenOrientation="sensorLandscape" />
 
         <activity
+            android:name=".PcFilesActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape" />
+
+        <activity
             android:name=".FileViewActivity"
             android:exported="false"
             android:screenOrientation="sensorLandscape" />

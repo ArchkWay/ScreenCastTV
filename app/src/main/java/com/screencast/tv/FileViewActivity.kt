@@ -13,14 +13,18 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import java.io.File
+import java.net.URL
 import java.util.Locale
+import kotlin.concurrent.thread
 
 class FileViewActivity : Activity() {
 
@@ -36,6 +40,8 @@ class FileViewActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var holdDirection = 0
     private var holdStartedAt = 0L
+    private var memoryId = ""
+    private var remote = false
     private val hideSeek = Runnable {
         centerSeek.visibility = View.GONE
         updateCenter()
@@ -70,29 +76,59 @@ class FileViewActivity : Activity() {
         positionText = findViewById(R.id.positionText)
         durationText = findViewById(R.id.durationText)
         val path = intent.getStringExtra(EXTRA_PATH)
+        val url = intent.getStringExtra(EXTRA_URL)
         val file = path?.let { File(it) }
-        if (file == null || !file.isFile) {
+        if (url == null && (file == null || !file.isFile)) {
             finish()
             return
         }
-        titleText.text = file.name
+        val name = intent.getStringExtra(EXTRA_TITLE) ?: file?.name ?: ""
+        titleText.text = name
+        val size = intent.getLongExtra(EXTRA_SIZE, file?.length() ?: 0L)
+        memoryId = PlaybackMemory.id(name, size)
+        remote = url != null
         val image = findViewById<ImageView>(R.id.image)
-        when (FilesCatalog.kind(file)) {
-            FilesCatalog.Kind.IMAGE -> {
-                playerView.visibility = View.GONE
-                image.visibility = View.VISIBLE
-                image.setImageBitmap(decodeImage(file))
+        val kind = FilesCatalog.kind(File(name))
+        if (kind == FilesCatalog.Kind.IMAGE) {
+            playerView.visibility = View.GONE
+            image.visibility = View.VISIBLE
+            if (url != null) loadRemoteImage(url, image) else image.setImageBitmap(decodeImage(file!!))
+            return
+        }
+        image.visibility = View.GONE
+        playerView.visibility = View.VISIBLE
+        startPlayer(if (url != null) Uri.parse(url) else Uri.fromFile(file))
+    }
+
+    private fun loadRemoteImage(url: String, image: ImageView) {
+        thread(isDaemon = true) {
+            val bytes = try {
+                URL(url).openStream().use { it.readBytes() }
+            } catch (_: Exception) {
+                null
             }
-            else -> {
-                image.visibility = View.GONE
-                playerView.visibility = View.VISIBLE
-                startPlayer(file)
+            handler.post {
+                if (bytes == null) {
+                    Toast.makeText(this, R.string.pc_files_offline, Toast.LENGTH_SHORT).show()
+                    finish()
+                } else {
+                    image.setImageBitmap(decodeImage(bytes))
+                }
             }
         }
     }
 
-    private fun startPlayer(file: File) {
-        val exo = ExoPlayer.Builder(this).build()
+    private fun startPlayer(uri: Uri) {
+        val builder = ExoPlayer.Builder(this)
+        if (remote) {
+            builder.setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(BUFFER_MIN_MS, BUFFER_MAX_MS, 2_500, 5_000)
+                    .setTargetBufferBytes(BUFFER_BYTES)
+                    .build(),
+            )
+        }
+        val exo = builder.build()
         exo.setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -102,19 +138,30 @@ class FileViewActivity : Activity() {
         )
         exo.volume = 1f
         exo.playWhenReady = true
-        exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+        val startMs = PlaybackMemory.load(this, memoryId)
+        exo.setMediaItem(MediaItem.fromUri(uri), startMs)
         exo.prepare()
         exo.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 updateCenter()
-                if (isPlaying) scheduleHide() else keepChrome()
+                if (isPlaying) {
+                    scheduleHide()
+                } else {
+                    rememberPosition()
+                    keepChrome()
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
+                    val duration = exo.duration
+                    if (startMs > 0L && duration != C.TIME_UNSET && duration in 1 until startMs) {
+                        exo.seekTo(0L)
+                    }
                     showChrome()
                 }
                 if (playbackState == Player.STATE_ENDED) {
+                    PlaybackMemory.clear(this@FileViewActivity, memoryId)
                     exo.seekTo(exo.duration.coerceAtLeast(0L))
                     exo.pause()
                     showChrome()
@@ -354,16 +401,44 @@ class FileViewActivity : Activity() {
     private fun decodeImage(file: File) = BitmapFactory.Options().run {
         inJustDecodeBounds = true
         BitmapFactory.decodeFile(file.absolutePath, this)
+        applySampleSize()
+        BitmapFactory.decodeFile(file.absolutePath, this)
+    }
+
+    private fun decodeImage(bytes: ByteArray) = BitmapFactory.Options().run {
+        inJustDecodeBounds = true
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, this)
+        applySampleSize()
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, this)
+    }
+
+    private fun BitmapFactory.Options.applySampleSize() {
         inJustDecodeBounds = false
         inSampleSize = 1
         val max = 1920
         if (outWidth > max || outHeight > max) {
             inSampleSize = maxOf(outWidth / max, outHeight / max).coerceAtLeast(1)
         }
-        BitmapFactory.decodeFile(file.absolutePath, this)
+    }
+
+    private fun rememberPosition() {
+        val exo = player ?: return
+        if (memoryId.isBlank()) return
+        if (exo.playbackState == Player.STATE_ENDED) {
+            PlaybackMemory.clear(this, memoryId)
+            return
+        }
+        val duration = exo.duration
+        PlaybackMemory.save(
+            this,
+            memoryId,
+            exo.currentPosition.coerceAtLeast(0L),
+            if (duration == C.TIME_UNSET) 0L else duration,
+        )
     }
 
     override fun onStop() {
+        rememberPosition()
         stopHold()
         handler.removeCallbacks(hideChrome)
         handler.removeCallbacks(hideSeek)
@@ -376,6 +451,12 @@ class FileViewActivity : Activity() {
 
     companion object {
         const val EXTRA_PATH = "path"
+        const val EXTRA_URL = "url"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_SIZE = "size"
+        private const val BUFFER_MIN_MS = 60_000
+        private const val BUFFER_MAX_MS = 180_000
+        private const val BUFFER_BYTES = 64 * 1024 * 1024
         private const val STEP_15_MS = 15_000L
         private const val STEP_30_MS = 30_000L
         private const val STEP_60_MS = 60_000L
