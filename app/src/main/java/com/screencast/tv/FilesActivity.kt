@@ -5,10 +5,13 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.MediaStore
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
@@ -18,6 +21,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 
 class FilesActivity : Activity() {
 
@@ -27,6 +31,20 @@ class FilesActivity : Activity() {
     private var selected = FilesCatalog.folders.first()
     private var items: List<TvFile> = emptyList()
     private var lastIndex = AdapterView.INVALID_POSITION
+    private var resumeName: String? = null
+    private var resumeSize = -1L
+    private var restoring = false
+    private var deleting = false
+    private var deleteLabel: String? = null
+    private var pendingDelete: List<File> = emptyList()
+    private var lastFingerprint = ""
+    private val handler = Handler(Looper.getMainLooper())
+    private val watch = object : Runnable {
+        override fun run() {
+            if (hasStoragePermission() && !deleting) reload(force = false)
+            handler.postDelayed(this, WATCH_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,15 +52,22 @@ class FilesActivity : Activity() {
         folderBar = findViewById(R.id.folderBar)
         list = findViewById(R.id.fileList)
         empty = findViewById(R.id.emptyText)
+        ListMemory.loadTv(this)?.let { saved ->
+            resumeName = saved.name
+            resumeSize = saved.sizeBytes
+            FilesCatalog.folders.find { it.title == saved.folder }?.let { selected = it }
+        }
         buildFolderButtons()
         list.itemsCanFocus = true
         list.setOnItemSelectedListener(object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 lastIndex = position
+                if (!restoring) items.getOrNull(position)?.let { remember(it) }
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         })
+        findViewById<Button>(R.id.searchButton).setOnClickListener { openSearch() }
         findViewById<Button>(R.id.deleteAllButton).setOnClickListener { confirmDeleteAll() }
         if (!hasStoragePermission()) {
             requestStoragePermission()
@@ -52,8 +77,15 @@ class FilesActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (hasStoragePermission()) {
-            reload()
+            reload(force = true)
         }
+        handler.removeCallbacks(watch)
+        handler.postDelayed(watch, WATCH_MS)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(watch)
+        super.onPause()
     }
 
     override fun onRequestPermissionsResult(
@@ -63,7 +95,7 @@ class FilesActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_STORAGE && grantResults.any { it == PackageManager.PERMISSION_GRANTED }) {
-            reload()
+            reload(force = true)
         } else if (requestCode == REQ_STORAGE) {
             empty.visibility = View.VISIBLE
             empty.setText(R.string.files_need_permission)
@@ -83,7 +115,7 @@ class FilesActivity : Activity() {
                 setOnClickListener {
                     selected = folder
                     highlightFolders()
-                    reload()
+                    reload(force = true)
                 }
             }
             val lp = LinearLayout.LayoutParams(
@@ -91,7 +123,7 @@ class FilesActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { marginEnd = 16 }
             folderBar.addView(button, lp)
-            if (index == 0) button.requestFocus()
+            if (folder == selected) button.requestFocus()
         }
         highlightFolders()
     }
@@ -103,12 +135,18 @@ class FilesActivity : Activity() {
         }
     }
 
-    private fun reload() {
-        items = FilesCatalog.listFiles(selected)
+    private fun reload(force: Boolean = true) {
+        val next = FilesCatalog.listFiles(selected, this)
+        val stamp = FilesCatalog.fingerprint(next)
+        if (!force && stamp == lastFingerprint) return
+        lastFingerprint = stamp
+        items = next
+        lastIndex = indexOfResume()
         if (lastIndex >= items.size) lastIndex = items.lastIndex
         if (items.isEmpty()) lastIndex = AdapterView.INVALID_POSITION
         empty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
         empty.setText(R.string.files_empty)
+        restoring = true
         list.adapter = object : ArrayAdapter<TvFile>(this, R.layout.item_tv_file, R.id.fileName, items) {
             override fun getView(position: Int, convertView: android.view.View?, parent: ViewGroup): View {
                 val view = super.getView(position, convertView, parent)
@@ -118,10 +156,12 @@ class FilesActivity : Activity() {
                     getString(R.string.files_meta, FilesCatalog.formatSize(item.sizeBytes), item.folderTitle)
                 view.findViewById<View>(R.id.fileInfo).setOnClickListener {
                     lastIndex = position
+                    remember(item)
                     openFile(item)
                 }
                 view.findViewById<Button>(R.id.deleteFileButton).setOnClickListener {
                     lastIndex = position
+                    remember(item)
                     confirmDeleteOne(item)
                 }
                 return view
@@ -129,6 +169,14 @@ class FilesActivity : Activity() {
         }
         if (lastIndex >= 0) {
             list.setSelection(lastIndex)
+            list.post {
+                list.setSelection(lastIndex)
+                val row = list.getChildAt(lastIndex - list.firstVisiblePosition)
+                row?.findViewById<View>(R.id.fileInfo)?.requestFocus() ?: row?.requestFocus()
+                restoring = false
+            }
+        } else {
+            list.post { restoring = false }
         }
         updateSpace()
     }
@@ -147,14 +195,7 @@ class FilesActivity : Activity() {
         confirm(
             getString(R.string.files_delete_one_title),
             getString(R.string.files_delete_one_message, item.name),
-        ) {
-            if (removeFromTv(item)) {
-                Toast.makeText(this, getString(R.string.files_deleted_one, item.name), Toast.LENGTH_SHORT).show()
-                reload()
-            } else {
-                Toast.makeText(this, R.string.files_delete_fail, Toast.LENGTH_SHORT).show()
-            }
-        }
+        ) { startDelete(listOf(item.file), item.name) }
     }
 
     private fun confirmDeleteAll() {
@@ -166,10 +207,8 @@ class FilesActivity : Activity() {
             getString(R.string.files_delete_all_title),
             getString(R.string.files_delete_all_message, selected.title, items.size),
         ) {
-            val gone = items.count { removeFromTv(it) }
             lastIndex = AdapterView.INVALID_POSITION
-            Toast.makeText(this, getString(R.string.files_deleted_all, gone), Toast.LENGTH_SHORT).show()
-            reload()
+            startDelete(items.map { it.file }, null)
         }
     }
 
@@ -180,38 +219,115 @@ class FilesActivity : Activity() {
             .setPositiveButton(R.string.files_delete_yes) { _, _ -> onYes() }
             .setNegativeButton(R.string.files_delete_no, null)
             .show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.requestFocus()
+    }
+
+    private fun startDelete(files: List<File>, label: String?) {
+        if (files.isEmpty() || deleting) return
+        deleting = true
+        deleteLabel = label
+        Toast.makeText(this, R.string.files_deleting, Toast.LENGTH_SHORT).show()
+        Thread {
+            val result = FileTrash.remove(this, files)
+            runOnUiThread { onDeleteResult(files.size, result) }
+        }.start()
+    }
+
+    private fun onDeleteResult(asked: Int, result: FileTrash.Result) {
+        deleting = false
+        when (result) {
+            FileTrash.Result.Gone -> {
+                reportDeleted(asked)
+                reload()
+            }
+            is FileTrash.Result.NeedConsent -> {
+                pendingDelete = result.pending
+                try {
+                    startIntentSenderForResult(result.sender, REQ_DELETE, null, 0, 0, 0)
+                } catch (_: Exception) {
+                    pendingDelete = emptyList()
+                    reportFail(getString(R.string.files_delete_no_dialog))
+                }
+            }
+            is FileTrash.Result.Failed -> reportFail(result.reason)
+        }
+    }
+
+    private fun finishSystemDelete() {
+        val pending = pendingDelete
+        pendingDelete = emptyList()
+        val gone = pending.filterNot { it.exists() }
+        gone.forEach { FileTrash.reindex(this, it) }
+        when {
+            gone.isNotEmpty() -> reportDeleted(gone.size)
+            pending.isNotEmpty() -> reportFail(getString(R.string.files_delete_declined))
+        }
+        reload()
+    }
+
+    private fun reportDeleted(count: Int) {
+        val label = deleteLabel
+        val text = if (count == 1 && label != null) {
+            getString(R.string.files_deleted_one, label)
+        } else {
+            getString(R.string.files_deleted_all, count)
+        }
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun reportFail(reason: String) {
+        val needAccess = Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()
+        val message = getString(R.string.files_delete_fail_reason, reason) +
+            if (needAccess) "\n\n" + getString(R.string.files_delete_need_all) else ""
+        val builder = AlertDialog.Builder(this)
+            .setTitle(R.string.files_delete_fail)
+            .setMessage(message)
+            .setNegativeButton(android.R.string.ok, null)
+        if (needAccess) {
+            builder.setPositiveButton(R.string.files_delete_open_settings) { _, _ -> openAllFilesAccess() }
+        }
+        val dialog = builder.show()
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.requestFocus()
     }
 
-    private fun removeFromTv(item: TvFile): Boolean {
-        val file = item.file
-        val path = file.absolutePath
-        var deleted = false
-        try {
-            file.setWritable(true)
-            deleted = file.delete() || !file.exists()
-        } catch (_: Exception) {
-            deleted = !file.exists()
+    private fun openAllFilesAccess() {
+        val self = Uri.parse("package:$packageName")
+        val attempts = listOf(
+            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, self),
+            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, self),
+        )
+        for (intent in attempts) {
+            try {
+                startActivity(intent)
+                return
+            } catch (_: Exception) {
+                continue
+            }
         }
-        if (!deleted) {
-            deleted = deleteViaMediaStore(path) || !file.exists()
-        }
-        MediaScannerConnection.scanFile(this, arrayOf(path), null, null)
-        return deleted
+        Toast.makeText(this, R.string.files_delete_no_settings, Toast.LENGTH_LONG).show()
     }
 
-    private fun deleteViaMediaStore(path: String): Boolean {
-        return try {
-            val uri = MediaStore.Files.getContentUri("external")
-            val gone = contentResolver.delete(
-                uri,
-                MediaStore.MediaColumns.DATA + "=?",
-                arrayOf(path),
-            )
-            gone > 0
-        } catch (_: Exception) {
-            false
+    private fun openSearch() {
+        if (items.isEmpty()) {
+            Toast.makeText(this, R.string.search_empty, Toast.LENGTH_SHORT).show()
+            return
         }
+        val hits = items.map { file ->
+            FileSearchDialog.Hit(
+                name = file.name,
+                meta = getString(
+                    R.string.files_meta,
+                    FilesCatalog.formatSize(file.sizeBytes),
+                    file.folderTitle,
+                ),
+                haystack = file.name + " " + file.folderTitle,
+                payload = file,
+            )
+        }
+        FileSearchDialog(this, hits) { hit ->
+            openFile(hit.payload as TvFile)
+        }.show()
     }
 
     private fun openFile(item: TvFile) {
@@ -220,10 +336,68 @@ class FilesActivity : Activity() {
             Toast.makeText(this, R.string.files_unsupported, Toast.LENGTH_SHORT).show()
             return
         }
-        startActivity(
-            Intent(this, FileViewActivity::class.java)
-                .putExtra(FileViewActivity.EXTRA_PATH, item.file.absolutePath),
+        val parent = item.file.parentFile
+        val siblings = if (parent == null) {
+            listOf(item)
+        } else {
+            (parent.listFiles()?.toList() ?: emptyList())
+                .filter { it.isFile && FilesCatalog.kind(it) == kind }
+                .sortedWith { a, b -> FilesCatalog.compareNames(a.name, b.name) }
+                .map { TvFile(it, item.folderTitle) }
+                .ifEmpty { listOf(item) }
+        }
+        val queue = siblings.map {
+            PlayQueueItem(android.net.Uri.fromFile(it.file), it.name, it.sizeBytes)
+        }
+        val index = siblings.indexOfFirst { it.file.absolutePath == item.file.absolutePath }.coerceAtLeast(0)
+        startActivityForResult(
+            FileViewActivity.putQueue(
+                Intent(this, FileViewActivity::class.java)
+                    .putExtra(FileViewActivity.EXTRA_PATH, item.file.absolutePath),
+                queue,
+                index,
+            ),
+            REQ_PLAY,
         )
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_DELETE) {
+            finishSystemDelete()
+            return
+        }
+        if (requestCode != REQ_PLAY || resultCode != RESULT_OK || data == null) return
+        val path = data.getStringExtra(FileViewActivity.EXTRA_PATH)
+        val title = data.getStringExtra(FileViewActivity.EXTRA_TITLE)
+        val found = items.indexOfFirst { file ->
+            (path != null && (file.file.absolutePath == path || file.file.path == path)) ||
+                (title != null && file.name == title)
+        }
+        if (found >= 0) {
+            lastIndex = found
+            remember(items[found])
+        } else if (!title.isNullOrBlank()) {
+            remember(title, data.getLongExtra(FileViewActivity.EXTRA_SIZE, -1L))
+        }
+    }
+
+    private fun remember(item: TvFile) {
+        remember(item.name, item.sizeBytes)
+    }
+
+    private fun remember(name: String, sizeBytes: Long) {
+        resumeName = name
+        resumeSize = sizeBytes
+        ListMemory.saveTv(this, name, sizeBytes, selected.title)
+    }
+
+    private fun indexOfResume(): Int {
+        val name = resumeName
+        if (name.isNullOrBlank() || items.isEmpty()) return AdapterView.INVALID_POSITION
+        val exact = items.indexOfFirst { it.name == name && it.sizeBytes == resumeSize }
+        if (exact >= 0) return exact
+        return items.indexOfFirst { it.name == name }
     }
 
     private fun hasStoragePermission(): Boolean {
@@ -262,5 +436,8 @@ class FilesActivity : Activity() {
 
     companion object {
         private const val REQ_STORAGE = 41
+        private const val REQ_PLAY = 17
+        private const val REQ_DELETE = 18
+        private const val WATCH_MS = 2500L
     }
 }

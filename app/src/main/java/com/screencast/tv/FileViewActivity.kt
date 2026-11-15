@@ -1,6 +1,8 @@
 package com.screencast.tv
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
@@ -10,21 +12,42 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.ImageView
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.FilteringMediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.PlayerView
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import kotlin.concurrent.thread
+import kotlin.math.abs
+import org.json.JSONObject
+
+data class PlayQueueItem(val uri: Uri, val title: String, val size: Long)
+
+private data class PlayInfo(
+    val fix: Boolean,
+    val ready: Boolean,
+    val progress: Int,
+    val error: String,
+    val bufferedMs: Long,
+)
 
 class FileViewActivity : Activity() {
 
@@ -37,11 +60,28 @@ class FileViewActivity : Activity() {
     private lateinit var seekBar: SeekBar
     private lateinit var positionText: TextView
     private lateinit var durationText: TextView
+    private lateinit var prepare: View
+    private lateinit var prepareBar: ProgressBar
+    private lateinit var prepareText: TextView
+    private lateinit var hintText: TextView
+    private lateinit var voiceButton: Button
     private val handler = Handler(Looper.getMainLooper())
-    private var holdDirection = 0
-    private var holdStartedAt = 0L
+    private var scrubDirection = 0
+    private var scrubStartedAt = 0L
+    private var seekTargetMs = NO_SEEK
     private var memoryId = ""
     private var remote = false
+    private var queue: List<PlayQueueItem> = emptyList()
+    private var queueIndex = 0
+    private var switching = false
+    private var playbackUri: Uri? = null
+    private var voiceOvers: List<VoiceOver> = emptyList()
+    /** -1 — встроенная дорожка, иначе индекс в [voiceOvers]. */
+    private var selectedVoice = EMBEDDED_VOICE
+    private var voiceDialog: AlertDialog? = null
+    private var prepareVoice = false
+    @Volatile private var playToken = 0
+    @Volatile private var voiceGen = 0
     private val hideSeek = Runnable {
         centerSeek.visibility = View.GONE
         updateCenter()
@@ -55,11 +95,24 @@ class FileViewActivity : Activity() {
             }
         }
     }
-    private val holdJump = object : Runnable {
+    private val scrubTick = object : Runnable {
         override fun run() {
-            if (holdDirection == 0) return
-            seekBy(holdDirection * currentStepMs())
-            handler.postDelayed(this, HOLD_JUMP_MS)
+            if (scrubDirection == 0) return
+            val duration = durationMs()
+            if (duration <= 0L) return
+            val step = SCRUB_TICK_MS * scrubSpeed()
+            seekTargetMs = (seekTargetMs + scrubDirection * step).coerceIn(0L, duration)
+            showSeekPreview()
+            handler.postDelayed(this, SCRUB_TICK_MS)
+        }
+    }
+    private val commitSeek = Runnable { applySeek() }
+
+    /** Таймкод пишем на ходу: выдернутый шнур или убитый процесс не дают шанса сохранить его в onStop. */
+    private val autoSave = object : Runnable {
+        override fun run() {
+            rememberPosition()
+            handler.postDelayed(this, AUTO_SAVE_MS)
         }
     }
 
@@ -75,6 +128,12 @@ class FileViewActivity : Activity() {
         seekBar = findViewById(R.id.seekBar)
         positionText = findViewById(R.id.positionText)
         durationText = findViewById(R.id.durationText)
+        prepare = findViewById(R.id.prepare)
+        prepareBar = findViewById(R.id.prepareBar)
+        prepareText = findViewById(R.id.prepareText)
+        hintText = findViewById(R.id.hintText)
+        voiceButton = findViewById(R.id.voiceButton)
+        voiceButton.setOnClickListener { showVoiceMenu() }
         val path = intent.getStringExtra(EXTRA_PATH)
         val url = intent.getStringExtra(EXTRA_URL)
         val file = path?.let { File(it) }
@@ -97,7 +156,344 @@ class FileViewActivity : Activity() {
         }
         image.visibility = View.GONE
         playerView.visibility = View.VISIBLE
-        startPlayer(if (url != null) Uri.parse(url) else Uri.fromFile(file))
+        queue = readQueue()
+        if (queue.isEmpty()) {
+            val uri = if (url != null) Uri.parse(url) else Uri.fromFile(file)
+            queue = listOf(PlayQueueItem(uri, name, size))
+        }
+        queueIndex = intent.getIntExtra(EXTRA_QUEUE_INDEX, 0).coerceIn(0, queue.lastIndex)
+        playAt(queueIndex, rememberCurrent = false)
+        if (queue.size == 1 && remote) loadPcSiblings()
+    }
+
+    private fun readQueue(): List<PlayQueueItem> {
+        val uris = intent.getStringArrayListExtra(EXTRA_QUEUE_URIS) ?: return emptyList()
+        val titles = intent.getStringArrayListExtra(EXTRA_QUEUE_TITLES) ?: return emptyList()
+        val sizes = intent.getLongArrayExtra(EXTRA_QUEUE_SIZES) ?: return emptyList()
+        if (uris.size != titles.size || uris.size != sizes.size) return emptyList()
+        return uris.indices.map { PlayQueueItem(Uri.parse(uris[it]), titles[it], sizes[it]) }
+    }
+
+    private fun loadPcSiblings() {
+        val current = queue.getOrNull(queueIndex) ?: return
+        thread(isDaemon = true) {
+            val server = PcFinder(this).remembered() ?: return@thread
+            val listing = try {
+                PcLibrary.fetch(server)
+            } catch (_: Exception) {
+                return@thread
+            }
+            val here = listing.files.firstOrNull {
+                it.name.equals(current.title, ignoreCase = true) && it.sizeBytes == current.size
+            } ?: return@thread
+            val siblings = listing.files
+                .filter { it.dir == here.dir && it.kind == here.kind }
+                .sortedWith { a, b -> FilesCatalog.compareNames(a.name, b.name) }
+            if (siblings.size <= 1) return@thread
+            val built = siblings.map { PlayQueueItem(Uri.parse(server.fileUrl(it.id)), it.name, it.sizeBytes) }
+            val idx = built.indexOfFirst { it.title == current.title && it.size == current.size }
+            handler.post {
+                queue = built
+                queueIndex = idx.coerceAtLeast(0)
+            }
+        }
+    }
+
+    private fun playAt(index: Int, rememberCurrent: Boolean) {
+        if (index !in queue.indices) return
+        if (rememberCurrent) rememberPosition()
+        val token = ++playToken
+        switching = true
+        hidePrepare()
+        voiceDialog?.dismiss()
+        voiceDialog = null
+        playerView.player = null
+        player?.release()
+        player = null
+        playbackUri = null
+        queueIndex = index
+        val item = queue[index]
+        titleText.text = item.title
+        memoryId = PlaybackMemory.id(item.title, item.size)
+        remote = item.uri.scheme == "http" || item.uri.scheme == "https"
+        voiceOvers = emptyList()
+        selectedVoice = EMBEDDED_VOICE
+        updateHint()
+        discoverVoices(item, token)
+        val raw = item.uri
+        thread(isDaemon = true) {
+            val uri = resolvePlayback(raw, token)
+            handler.post {
+                if (isFinishing || token != playToken || queueIndex != index) return@post
+                hidePrepare()
+                if (uri == null) {
+                    Toast.makeText(this, R.string.player_prepare_failed, Toast.LENGTH_LONG).show()
+                    switching = false
+                    finish()
+                    return@post
+                }
+                startPlayer(uri, resume = true)
+                switching = false
+            }
+        }
+    }
+
+    private fun discoverVoices(item: PlayQueueItem, token: Int) {
+        thread(isDaemon = true) {
+            val found = if (remote) {
+                discoverRemoteVoices(item)
+            } else {
+                val file = item.uri.path?.let(::File)
+                if (file != null && file.isFile) ExternalAudio.findLocal(file) else emptyList()
+            }
+            handler.post {
+                if (isFinishing || token != playToken) return@post
+                voiceOvers = found
+                updateHint()
+                if (found.isNotEmpty()) {
+                    Toast.makeText(
+                        this,
+                        getString(R.string.player_voice_found, found.size),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
+    }
+
+    private fun discoverRemoteVoices(item: PlayQueueItem): List<VoiceOver> {
+        val server = PcFinder(this).remembered() ?: return emptyList()
+        val listing = try {
+            PcLibrary.fetch(server)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val here = listing.files.firstOrNull {
+            it.name.equals(item.title, ignoreCase = true) && it.sizeBytes == item.size
+        } ?: return emptyList()
+        return ExternalAudio.findRemote(here.name, here.dir, listing.files, server)
+    }
+
+    private fun voiceNeedsFix(uri: Uri): Boolean {
+        if (uri.scheme != "http" && uri.scheme != "https") return false
+        val name = uri.lastPathSegment?.lowercase(Locale.US) ?: return false
+        return name.endsWith(".ac3") || name.endsWith(".eac3") || name.endsWith(".dts") ||
+            name.endsWith(".mka") || name.endsWith(".wma") || name.endsWith(".opus")
+    }
+
+    /** AC3 с компьютера сначала становится стерео AAC. Пока файла нет — на экране подготовка. */
+    private fun resolveVoice(uri: Uri, token: Int, generation: Int): Uri? {
+        val infoUrl = uri.toString().replace("/file/", "/voiceinfo/")
+        var misses = 0
+        while (token == playToken && generation == voiceGen) {
+            val info = fetchPlayInfo(infoUrl)
+            if (info == null) {
+                misses++
+                if (misses >= 5) return null
+                if (!sleepPrepare()) return null
+                continue
+            }
+            misses = 0
+            if (!info.fix) return null
+            if (info.error.isNotEmpty() && !info.ready) return null
+            if (info.ready) {
+                val id = uri.lastPathSegment ?: return null
+                val base = uri.toString().substringBefore("/file/")
+                return Uri.parse("$base/voice/$id/audio.m4a")
+            }
+            val progress = info.progress
+            handler.post {
+                if (token == playToken && generation == voiceGen) showPrepare(progress)
+            }
+            if (!sleepPrepare()) return null
+        }
+        return null
+    }
+
+    private fun updateHint() {
+        val hasVoice = voiceOvers.isNotEmpty()
+        hintText.setText(if (hasVoice) R.string.player_hint_voice else R.string.player_hint)
+        if (!hasVoice) blurVoiceButton()
+        voiceButton.visibility = if (hasVoice) View.VISIBLE else View.GONE
+        if (hasVoice) {
+            voiceButton.isFocusable = true
+            voiceButton.isFocusableInTouchMode = true
+        }
+    }
+
+    /** Сброс фокуса без немедленного возврата на ту же кнопку. */
+    private fun blurVoiceButton() {
+        if (!::voiceButton.isInitialized || !voiceButton.isFocused) return
+        voiceButton.isFocusable = false
+        voiceButton.isFocusableInTouchMode = false
+        voiceButton.clearFocus()
+        val allow = voiceButton.visibility == View.VISIBLE
+        voiceButton.isFocusable = allow
+        voiceButton.isFocusableInTouchMode = allow
+    }
+
+    private fun showVoiceMenu() {
+        if (voiceOvers.isEmpty()) {
+            showChrome()
+            return
+        }
+        stopScrub()
+        val labels = Array(voiceOvers.size + 1) { i ->
+            if (i == 0) getString(R.string.player_voice_embedded) else voiceOvers[i - 1].label
+        }
+        val checked = (selectedVoice + 1).coerceIn(0, labels.lastIndex)
+        voiceDialog?.dismiss()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.player_voice_title)
+            .setSingleChoiceItems(labels, checked) { d, which ->
+                d.dismiss()
+                selectVoice(which - 1)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        voiceDialog = dialog
+        dialog.listView?.post {
+            dialog.listView?.requestFocus()
+            dialog.listView?.setSelection(checked)
+        }
+    }
+
+    private fun selectVoice(index: Int) {
+        val next = if (index < 0) EMBEDDED_VOICE else index.coerceIn(0, voiceOvers.lastIndex)
+        if (next == selectedVoice) return
+        val uri = playbackUri ?: return
+        val voice = voiceOvers.getOrNull(next)
+        if (voice != null && voiceNeedsFix(voice.uri)) {
+            val token = playToken
+            val generation = ++voiceGen
+            prepareVoice = true
+            showPrepare(0)
+            thread(isDaemon = true) {
+                val resolved = resolveVoice(voice.uri, token, generation)
+                handler.post {
+                    if (isFinishing || generation != voiceGen || token != playToken) return@post
+                    prepareVoice = false
+                    hidePrepare()
+                    if (resolved == null) {
+                        Toast.makeText(this, R.string.player_voice_failed, Toast.LENGTH_LONG).show()
+                        return@post
+                    }
+                    switchPlayback(uri, next, resolved)
+                }
+            }
+            return
+        }
+        switchPlayback(uri, next, null)
+    }
+
+    private fun switchPlayback(uri: Uri, voiceIndex: Int, audioUri: Uri?) {
+        val position = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        val wantPlay = player?.playWhenReady != false
+        rememberPosition()
+        selectedVoice = voiceIndex
+        playerView.player = null
+        player?.release()
+        player = null
+        startPlayer(uri, resume = false, startAt = position, play = wantPlay, audioUri = audioUri)
+    }
+
+    /**
+     * AVI/Xvid телевизор не тянет своим декодером. Компьютер собирает H.264,
+     * и плеер стартует с уже готового начала, не дожидаясь всего фильма.
+     * Сохранённое место ждёт, пока перекодирование до него дойдёт.
+     */
+    private fun resolvePlayback(uri: Uri, token: Int): Uri? {
+        val name = uri.lastPathSegment?.lowercase(Locale.US) ?: return uri
+        val soft = name.endsWith(".avi") || name.endsWith(".divx") || name.endsWith(".xvid")
+            || name.endsWith(".wmv") || name.endsWith(".asf") || name.endsWith(".flv")
+        if (!soft || (uri.scheme != "http" && uri.scheme != "https")) return uri
+        handler.post { if (token == playToken) showPrepare(0) }
+        val infoUrl = uri.toString().replace("/file/", "/playinfo/")
+        val resumeAt = PlaybackMemory.load(this, memoryId)
+        var misses = 0
+        var sawFix = false
+        while (token == playToken) {
+            val info = fetchPlayInfo(infoUrl)
+            if (info == null) {
+                misses++
+                if (!sawFix && misses >= 5) return uri
+                if (!sleepPrepare()) return uri
+                continue
+            }
+            misses = 0
+            if (!info.fix) return uri
+            sawFix = true
+            if (info.error.isNotEmpty() && !info.ready) return null
+            val caughtUp = info.bufferedMs >= START_BUFFER_MS && resumeAt <= info.bufferedMs - 4_000L
+            if (info.ready || caughtUp) {
+                val id = uri.lastPathSegment ?: return uri
+                val base = uri.toString().substringBefore("/file/")
+                return Uri.parse("$base/play/$id/index.m3u8")
+            }
+            val progress = info.progress
+            handler.post { if (token == playToken) showPrepare(progress) }
+            if (!sleepPrepare()) return uri
+        }
+        return uri
+    }
+
+    private fun fetchPlayInfo(url: String): PlayInfo? {
+        return try {
+            val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 8000
+            }
+            val text = try {
+                connection.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                connection.disconnect()
+            }
+            val json = JSONObject(text)
+            PlayInfo(
+                json.optBoolean("fix"),
+                json.optBoolean("ready"),
+                json.optInt("progress"),
+                json.optString("error"),
+                (json.optDouble("buffered", 0.0) * 1000.0).toLong(),
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sleepPrepare(): Boolean {
+        return try {
+            Thread.sleep(600)
+            true
+        } catch (_: InterruptedException) {
+            false
+        }
+    }
+
+    private fun showPrepare(progress: Int) {
+        chrome.visibility = View.GONE
+        prepare.visibility = View.VISIBLE
+        val idle = if (prepareVoice) R.string.player_voice_prepare else R.string.player_prepare
+        val busy = if (prepareVoice) R.string.player_voice_prepare_progress else R.string.player_prepare_progress
+        if (progress <= 0) {
+            prepareBar.isIndeterminate = true
+            prepareText.setText(idle)
+        } else {
+            prepareBar.isIndeterminate = false
+            prepareBar.progress = progress.coerceIn(0, 100)
+            prepareText.text = getString(busy, progress.coerceIn(0, 100))
+        }
+    }
+
+    private fun hidePrepare() {
+        prepare.visibility = View.GONE
+    }
+
+    private fun playNext(): Boolean {
+        if (queueIndex + 1 >= queue.size) return false
+        PlaybackMemory.clear(this, memoryId)
+        playAt(queueIndex + 1, rememberCurrent = false)
+        return true
     }
 
     private fun loadRemoteImage(url: String, image: ImageView) {
@@ -118,7 +514,37 @@ class FileViewActivity : Activity() {
         }
     }
 
-    private fun startPlayer(uri: Uri) {
+    private fun startPlayer(
+        uri: Uri,
+        resume: Boolean = true,
+        startAt: Long? = null,
+        play: Boolean = true,
+        audioUri: Uri? = null,
+    ) {
+        val voice = if (audioUri == null) voiceOvers.getOrNull(selectedVoice) else null
+        if (voice != null && voiceNeedsFix(voice.uri)) {
+            val token = playToken
+            val generation = ++voiceGen
+            prepareVoice = true
+            val startMs = startAt ?: if (resume) PlaybackMemory.load(this, memoryId) else 0L
+            thread(isDaemon = true) {
+                val resolved = resolveVoice(voice.uri, token, generation)
+                handler.post {
+                    if (isFinishing || generation != voiceGen || token != playToken) return@post
+                    prepareVoice = false
+                    hidePrepare()
+                    if (resolved == null) {
+                        Toast.makeText(this, R.string.player_voice_failed, Toast.LENGTH_LONG).show()
+                        selectedVoice = EMBEDDED_VOICE
+                        startPlayer(uri, resume = false, startAt = startMs, play = play)
+                        return@post
+                    }
+                    startPlayer(uri, resume = false, startAt = startMs, play = play, audioUri = resolved)
+                }
+            }
+            return
+        }
+        prepareVoice = false
         val builder = ExoPlayer.Builder(this)
         if (remote) {
             builder.setLoadControl(
@@ -137,9 +563,33 @@ class FileViewActivity : Activity() {
             true,
         )
         exo.volume = 1f
-        exo.playWhenReady = true
-        val startMs = PlaybackMemory.load(this, memoryId)
-        exo.setMediaItem(MediaItem.fromUri(uri), startMs)
+        exo.playWhenReady = play
+        // Точный кадр при перемотке стоит долгой раскодировки: ближайший опорный кадр честнее.
+        exo.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        val startMs = startAt ?: if (resume) PlaybackMemory.load(this, memoryId) else 0L
+        var applyStart = startMs > 0L
+        playbackUri = uri
+        val factory = DefaultMediaSourceFactory(this)
+        val videoItem = MediaItem.Builder().setUri(uri).also { item ->
+            if (uri.lastPathSegment?.lowercase(Locale.US)?.endsWith(".m3u8") == true) {
+                item.setMimeType(MimeTypes.APPLICATION_M3U8)
+            }
+        }.build()
+        val videoSource = factory.createMediaSource(videoItem)
+        val externalAudio = audioUri ?: voice?.uri
+        val source = if (externalAudio != null) {
+            val videoOnly = FilteringMediaSource(videoSource, setOf(C.TRACK_TYPE_VIDEO))
+            val audioItem = MediaItem.Builder().setUri(externalAudio).also { item ->
+                val leaf = externalAudio.lastPathSegment?.lowercase(Locale.US)
+                if (leaf?.endsWith(".m4a") == true) item.setMimeType(MimeTypes.AUDIO_MP4)
+            }.build()
+            val audioSource = factory.createMediaSource(audioItem)
+            // Длительность берём у видео: у файла озвучки она часто на пару секунд короче.
+            MergingMediaSource(true, false, videoOnly, audioSource)
+        } else {
+            videoSource
+        }
+        exo.setMediaSource(source, startMs)
         exo.prepare()
         exo.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -152,19 +602,41 @@ class FileViewActivity : Activity() {
                 }
             }
 
+            override fun onPlayerError(error: PlaybackException) {
+                rememberPosition()
+                val message = if (selectedVoice != EMBEDDED_VOICE) {
+                    R.string.player_voice_failed
+                } else {
+                    R.string.player_error
+                }
+                Toast.makeText(this@FileViewActivity, message, Toast.LENGTH_LONG).show()
+                showChrome()
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     val duration = exo.duration
-                    if (startMs > 0L && duration != C.TIME_UNSET && duration in 1 until startMs) {
-                        exo.seekTo(0L)
+                    if (applyStart) {
+                        applyStart = false
+                        if (duration != C.TIME_UNSET && duration in 1 until startMs) {
+                            exo.seekTo(0L)
+                        } else if (abs(exo.currentPosition - startMs) > 3_000L) {
+                            val cap = if (duration == C.TIME_UNSET) startMs else duration
+                            exo.seekTo(startMs.coerceAtMost(cap))
+                        }
                     }
                     showChrome()
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     PlaybackMemory.clear(this@FileViewActivity, memoryId)
-                    exo.seekTo(exo.duration.coerceAtLeast(0L))
-                    exo.pause()
-                    showChrome()
+                    handler.post {
+                        if (!playNext()) {
+                            val current = player ?: return@post
+                            current.seekTo(current.duration.coerceAtLeast(0L))
+                            current.pause()
+                            showChrome()
+                        }
+                    }
                 }
                 updateChrome()
                 updateCenter()
@@ -172,30 +644,40 @@ class FileViewActivity : Activity() {
         })
         playerView.player = exo
         player = exo
+        handler.removeCallbacks(autoSave)
+        handler.postDelayed(autoSave, AUTO_SAVE_MS)
         showChrome()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val exo = player ?: return super.onKeyDown(keyCode, event)
-        if ((event?.repeatCount ?: 0) > 0 && isSeekKey(keyCode)) return true
         return when (keyCode) {
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             -> {
-                stopHold()
-                togglePlay()
-                true
+                if (keyCode != KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && voiceButton.isFocused) {
+                    if ((event?.repeatCount ?: 0) > 0 || voiceDialog?.isShowing == true) return true
+                    showVoiceMenu()
+                    true
+                } else {
+                    stopScrub()
+                    blurVoiceButton()
+                    togglePlay()
+                    true
+                }
             }
             KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                stopHold()
+                stopScrub()
+                blurVoiceButton()
                 if (exo.playbackState == Player.STATE_ENDED) exo.seekTo(0)
                 exo.play()
                 showChrome()
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                stopHold()
+                stopScrub()
+                blurVoiceButton()
                 exo.pause()
                 showChrome()
                 true
@@ -205,7 +687,7 @@ class FileViewActivity : Activity() {
             KeyEvent.KEYCODE_MEDIA_PREVIOUS,
             KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD,
             -> {
-                startHoldKey(-1)
+                startScrub(-1, (event?.repeatCount ?: 0) > 0)
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT,
@@ -213,12 +695,33 @@ class FileViewActivity : Activity() {
             KeyEvent.KEYCODE_MEDIA_NEXT,
             KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD,
             -> {
-                startHoldKey(1)
+                startScrub(1, (event?.repeatCount ?: 0) > 0)
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP,
-            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_MENU,
+            KeyEvent.KEYCODE_INFO,
             -> {
+                if ((event?.repeatCount ?: 0) > 0 || voiceDialog?.isShowing == true) return true
+                if (voiceOvers.isNotEmpty()) showVoiceMenu() else showChrome()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (voiceDialog?.isShowing == true) return true
+                val chromeWasVisible = chrome.visibility == View.VISIBLE
+                showChrome()
+                if (chromeWasVisible && voiceButton.visibility == View.VISIBLE && !voiceButton.isFocused) {
+                    voiceButton.post {
+                        if (!isFinishing && chrome.visibility == View.VISIBLE && voiceButton.visibility == View.VISIBLE) {
+                            voiceButton.requestFocus()
+                        }
+                    }
+                }
+                true
+            }
+            KeyEvent.KEYCODE_BACK -> {
+                if (!voiceButton.isFocused) return super.onKeyDown(keyCode, event)
+                blurVoiceButton()
                 showChrome()
                 true
             }
@@ -228,7 +731,7 @@ class FileViewActivity : Activity() {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (player != null && isSeekKey(keyCode)) {
-            finishHoldKey()
+            endScrub()
             return true
         }
         return super.onKeyUp(keyCode, event)
@@ -245,36 +748,81 @@ class FileViewActivity : Activity() {
             keyCode == KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD
     }
 
-    private fun startHoldKey(direction: Int) {
-        if (holdDirection == direction) return
-        stopHold()
-        holdDirection = direction
-        holdStartedAt = SystemClock.uptimeMillis()
-        seekBy(direction * STEP_15_MS)
-        handler.removeCallbacks(holdJump)
-        handler.postDelayed(holdJump, HOLD_JUMP_MS)
+    /**
+     * Перемотка идёт по «призрачной» позиции: пока жмут кнопку, двигается только метка на полосе,
+     * а плеер получает единственный seekTo в конце. Иначе каждое нажатие било по декодеру и сети.
+     */
+    private fun startScrub(direction: Int, repeat: Boolean) {
+        if (repeat) return
+        blurVoiceButton()
+        val duration = durationMs()
+        if (duration <= 0L) return
+        val exo = player ?: return
+        if (seekTargetMs == NO_SEEK) seekTargetMs = exo.currentPosition.coerceIn(0L, duration)
+        scrubDirection = direction
+        scrubStartedAt = SystemClock.uptimeMillis()
+        seekTargetMs = (seekTargetMs + direction * TAP_STEP_MS).coerceIn(0L, duration)
+        showSeekPreview()
+        handler.removeCallbacks(commitSeek)
+        handler.removeCallbacks(scrubTick)
+        handler.postDelayed(scrubTick, SCRUB_START_MS)
     }
 
-    private fun finishHoldKey() {
-        if (holdDirection == 0) return
-        stopHold()
+    /** Небольшая пауза перед seekTo склеивает серию быстрых нажатий в один прыжок. */
+    private fun endScrub() {
+        scrubDirection = 0
+        handler.removeCallbacks(scrubTick)
+        if (seekTargetMs == NO_SEEK) return
+        handler.removeCallbacks(commitSeek)
+        handler.postDelayed(commitSeek, COMMIT_DELAY_MS)
+    }
+
+    private fun applySeek() {
+        handler.removeCallbacks(commitSeek)
+        val target = seekTargetMs
+        seekTargetMs = NO_SEEK
+        val exo = player ?: return
+        if (target == NO_SEEK) return
+        exo.seekTo(target)
+        if (exo.playbackState == Player.STATE_ENDED && target < durationMs()) exo.play()
+        rememberPosition()
         handler.removeCallbacks(hideSeek)
-        updateCenter()
+        handler.postDelayed(hideSeek, SEEK_BADGE_MS)
+        updateChrome()
         scheduleHide()
     }
 
-    private fun currentStepMs(): Long {
-        val held = SystemClock.uptimeMillis() - holdStartedAt
+    private fun stopScrub() {
+        scrubDirection = 0
+        handler.removeCallbacks(scrubTick)
+        applySeek()
+    }
+
+    private fun scrubbing(): Boolean = scrubDirection != 0 || seekTargetMs != NO_SEEK
+
+    /** Чем дольше держат кнопку, тем больше секунд видео проходит за один тик. */
+    private fun scrubSpeed(): Long {
+        val held = SystemClock.uptimeMillis() - scrubStartedAt
         return when {
-            held < STEP_30_AFTER_MS -> STEP_15_MS
-            held < STEP_60_AFTER_MS -> STEP_30_MS
-            else -> STEP_60_MS
+            held < SPEED_MID_AFTER_MS -> SPEED_SLOW
+            held < SPEED_FAST_AFTER_MS -> SPEED_MID
+            held < SPEED_RUSH_AFTER_MS -> SPEED_FAST
+            else -> SPEED_RUSH
         }
     }
 
-    private fun stopHold() {
-        handler.removeCallbacks(holdJump)
-        holdDirection = 0
+    private fun durationMs(): Long {
+        val duration = player?.duration ?: return 0L
+        return if (duration == C.TIME_UNSET) 0L else duration
+    }
+
+    private fun showSeekPreview() {
+        val exo = player ?: return
+        centerSeek.text = seekLabelFor(seekTargetMs - exo.currentPosition)
+        centerSeek.visibility = View.VISIBLE
+        centerPlay.visibility = View.GONE
+        handler.removeCallbacks(hideSeek)
+        showChrome(keepSeek = true)
     }
 
     private fun togglePlay() {
@@ -290,40 +838,9 @@ class FileViewActivity : Activity() {
         showChrome()
     }
 
-    private fun seekBy(deltaMs: Long) {
-        val exo = player ?: return
-        val duration = exo.duration
-        if (duration == C.TIME_UNSET || duration <= 0L) return
-        val target = (exo.currentPosition + deltaMs).coerceIn(0L, duration)
-        exo.seekTo(target)
-        if (exo.playbackState == Player.STATE_ENDED && target < duration) {
-            exo.play()
-        }
-        centerSeek.text = seekLabelFor(deltaMs)
-        centerSeek.visibility = View.VISIBLE
-        centerPlay.visibility = View.GONE
-        handler.removeCallbacks(hideSeek)
-        handler.postDelayed(hideSeek, 800)
-        showChrome(keepSeek = true)
-    }
-
     private fun seekLabelFor(deltaMs: Long): String {
-        val absMs = kotlin.math.abs(deltaMs)
-        return if (absMs >= 60_000L) {
-            val minutes = (absMs / 60_000L).toInt()
-            if (deltaMs < 0) {
-                getString(R.string.player_seek_back_min, minutes)
-            } else {
-                getString(R.string.player_seek_forward_min, minutes)
-            }
-        } else {
-            val seconds = (absMs / 1000L).toInt()
-            if (deltaMs < 0) {
-                getString(R.string.player_seek_back, seconds)
-            } else {
-                getString(R.string.player_seek_forward, seconds)
-            }
-        }
+        val sign = if (deltaMs < 0L) "−" else "+"
+        return sign + " " + formatTime(kotlin.math.abs(deltaMs))
     }
 
     private fun showChrome(keepSeek: Boolean = false) {
@@ -334,7 +851,7 @@ class FileViewActivity : Activity() {
         updateCenter()
         handler.removeCallbacks(tick)
         handler.postDelayed(tick, 250)
-        if (player?.isPlaying == true && holdDirection == 0) {
+        if (player?.isPlaying == true && !scrubbing()) {
             scheduleHide()
         } else {
             keepChrome()
@@ -351,7 +868,7 @@ class FileViewActivity : Activity() {
     }
 
     private fun hideChromeIfPlaying() {
-        if (holdDirection != 0) return
+        if (scrubbing() || voiceButton.isFocused) return
         if (player?.isPlaying != true) return
         chrome.visibility = View.GONE
         centerSeek.visibility = View.GONE
@@ -359,7 +876,7 @@ class FileViewActivity : Activity() {
 
     private fun updateCenter() {
         val exo = player ?: return
-        if (holdDirection != 0 || centerSeek.visibility == View.VISIBLE) {
+        if (scrubbing() || centerSeek.visibility == View.VISIBLE) {
             centerPlay.visibility = View.GONE
             return
         }
@@ -375,7 +892,7 @@ class FileViewActivity : Activity() {
     private fun updateChrome() {
         val exo = player ?: return
         val duration = exo.duration
-        val position = exo.currentPosition.coerceAtLeast(0L)
+        val position = if (seekTargetMs == NO_SEEK) exo.currentPosition.coerceAtLeast(0L) else seekTargetMs
         val known = duration != C.TIME_UNSET && duration > 0L
         seekBar.progress = if (known) {
             ((position * seekBar.max) / duration).toInt().coerceIn(0, seekBar.max)
@@ -422,6 +939,7 @@ class FileViewActivity : Activity() {
     }
 
     private fun rememberPosition() {
+        if (switching) return
         val exo = player ?: return
         if (memoryId.isBlank()) return
         if (exo.playbackState == Player.STATE_ENDED) {
@@ -429,17 +947,40 @@ class FileViewActivity : Activity() {
             return
         }
         val duration = exo.duration
+        val position = if (seekTargetMs == NO_SEEK) exo.currentPosition else seekTargetMs
         PlaybackMemory.save(
             this,
             memoryId,
-            exo.currentPosition.coerceAtLeast(0L),
+            position.coerceAtLeast(0L),
             if (duration == C.TIME_UNSET) 0L else duration,
         )
     }
 
+    override fun finish() {
+        val item = queue.getOrNull(queueIndex)
+        if (item != null) {
+            setResult(
+                RESULT_OK,
+                Intent()
+                    .putExtra(EXTRA_TITLE, item.title)
+                    .putExtra(EXTRA_SIZE, item.size)
+                    .putExtra(EXTRA_URL, item.uri.toString())
+                    .putExtra(EXTRA_PATH, item.uri.path),
+            )
+        }
+        super.finish()
+    }
+
     override fun onStop() {
+        if (isFinishing) playToken++
         rememberPosition()
-        stopHold()
+        scrubDirection = 0
+        seekTargetMs = NO_SEEK
+        voiceDialog?.dismiss()
+        voiceDialog = null
+        handler.removeCallbacks(autoSave)
+        handler.removeCallbacks(scrubTick)
+        handler.removeCallbacks(commitSeek)
         handler.removeCallbacks(hideChrome)
         handler.removeCallbacks(hideSeek)
         handler.removeCallbacks(tick)
@@ -454,15 +995,37 @@ class FileViewActivity : Activity() {
         const val EXTRA_URL = "url"
         const val EXTRA_TITLE = "title"
         const val EXTRA_SIZE = "size"
+        const val EXTRA_QUEUE_URIS = "queue_uris"
+        const val EXTRA_QUEUE_TITLES = "queue_titles"
+        const val EXTRA_QUEUE_SIZES = "queue_sizes"
+        const val EXTRA_QUEUE_INDEX = "queue_index"
+        private const val EMBEDDED_VOICE = -1
+
+        fun putQueue(intent: Intent, items: List<PlayQueueItem>, index: Int): Intent {
+            intent.putStringArrayListExtra(EXTRA_QUEUE_URIS, ArrayList(items.map { it.uri.toString() }))
+            intent.putStringArrayListExtra(EXTRA_QUEUE_TITLES, ArrayList(items.map { it.title }))
+            intent.putExtra(EXTRA_QUEUE_SIZES, items.map { it.size }.toLongArray())
+            intent.putExtra(EXTRA_QUEUE_INDEX, index)
+            return intent
+        }
         private const val BUFFER_MIN_MS = 60_000
         private const val BUFFER_MAX_MS = 180_000
         private const val BUFFER_BYTES = 64 * 1024 * 1024
-        private const val STEP_15_MS = 15_000L
-        private const val STEP_30_MS = 30_000L
-        private const val STEP_60_MS = 60_000L
-        private const val STEP_30_AFTER_MS = 3_000L
-        private const val STEP_60_AFTER_MS = 6_000L
-        private const val HOLD_JUMP_MS = 800L
+        private const val AUTO_SAVE_MS = 5_000L
+        private const val NO_SEEK = -1L
+        private const val TAP_STEP_MS = 10_000L
+        private const val SCRUB_START_MS = 400L
+        private const val SCRUB_TICK_MS = 60L
+        private const val COMMIT_DELAY_MS = 350L
+        private const val SEEK_BADGE_MS = 900L
+        private const val SPEED_SLOW = 20L
+        private const val SPEED_MID = 60L
+        private const val SPEED_FAST = 150L
+        private const val SPEED_RUSH = 300L
+        private const val SPEED_MID_AFTER_MS = 1_500L
+        private const val SPEED_FAST_AFTER_MS = 4_000L
+        private const val SPEED_RUSH_AFTER_MS = 8_000L
         private const val CONTROLS_MS = 2800L
+        private const val START_BUFFER_MS = 8_000L
     }
 }

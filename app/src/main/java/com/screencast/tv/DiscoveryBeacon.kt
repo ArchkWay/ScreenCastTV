@@ -36,12 +36,15 @@ class DiscoveryBeacon(
                 reuseAddress = true
             }
             socket = sock
-            val broadcast = InetAddress.getByName("255.255.255.255")
             while (running) {
                 try {
-                    val ip = NetworkUtil.preferredIpv4() ?: continue
-                    val payload = "${CastPorts.MAGIC}|$ip|$streamPort|${Build.MODEL}".toByteArray(Charsets.UTF_8)
-                    sock.send(DatagramPacket(payload, payload.size, broadcast, CastPorts.DISCOVERY))
+                    val ip = NetworkUtil.preferredIpv4()
+                    if (ip != null) {
+                        val payload = "${CastPorts.MAGIC}|$ip|$streamPort|${Build.MODEL}".toByteArray(Charsets.UTF_8)
+                        for (target in broadcastTargets(ip)) {
+                            sock.send(DatagramPacket(payload, payload.size, target, CastPorts.DISCOVERY))
+                        }
+                    }
                 } catch (_: Exception) {
                 }
                 try {
@@ -62,5 +65,15 @@ class DiscoveryBeacon(
             if (multicastLock?.isHeld == true) multicastLock.release()
         } catch (_: Exception) {
         }
+    }
+
+    private fun broadcastTargets(ip: String): List<InetAddress> {
+        val found = mutableListOf<InetAddress>()
+        runCatching { found += InetAddress.getByName("255.255.255.255") }
+        val parts = ip.split(".")
+        if (parts.size == 4) {
+            runCatching { found += InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255") }
+        }
+        return found.distinctBy { it.hostAddress }
     }
 }

@@ -3,7 +3,7 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/bg"
+    android:background="@color/player_bg"
     android:keepScreenOn="true">
 
     <androidx.media3.ui.PlayerView
@@ -12,7 +12,7 @@
         android:layout_height="match_parent"
         app:keep_content_on_player_reset="true"
         app:resize_mode="fit"
-        app:shutter_background_color="@color/bg"
+        app:shutter_background_color="@color/player_bg"
         app:surface_type="surface_view"
         app:use_controller="false" />
 
@@ -130,12 +130,65 @@
                     android:textSize="18sp" />
 
                 <TextView
+                    android:id="@+id/hintText"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/player_hint"
                     android:textColor="@color/muted"
                     android:textSize="16sp" />
+
+                <Button
+                    android:id="@+id/voiceButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="16dp"
+                    android:background="@drawable/tv_button"
+                    android:focusable="true"
+                    android:focusableInTouchMode="true"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:nextFocusDown="@id/voiceButton"
+                    android:nextFocusLeft="@id/voiceButton"
+                    android:nextFocusRight="@id/voiceButton"
+                    android:nextFocusUp="@id/voiceButton"
+                    android:paddingStart="18dp"
+                    android:paddingTop="8dp"
+                    android:paddingEnd="18dp"
+                    android:paddingBottom="8dp"
+                    android:text="@string/player_voice_button"
+                    android:textAllCaps="false"
+                    android:textColor="@color/text"
+                    android:textSize="16sp"
+                    android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/prepare"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <ProgressBar
+            android:id="@+id/prepareBar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="480dp"
+            android:layout_height="wrap_content"
+            android:indeterminate="true"
+            android:max="100"
+            android:progressTint="@color/accent" />
+
+        <TextView
+            android:id="@+id/prepareText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="22dp"
+            android:background="@drawable/player_badge"
+            android:text="@string/player_prepare"
+            android:textColor="@color/text"
+            android:textSize="28sp" />
     </LinearLayout>
 </FrameLayout>

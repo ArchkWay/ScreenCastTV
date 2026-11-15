@@ -40,6 +40,8 @@
         android:focusableInTouchMode="true"
         android:gravity="center_vertical"
         android:nextFocusDown="@id/pcFileColumn"
+        android:nextFocusLeft="@id/pcSearchButton"
+        android:nextFocusRight="@id/pcSearchButton"
         android:orientation="horizontal"
         android:paddingStart="18dp"
         android:paddingTop="10dp"
@@ -62,51 +64,103 @@
             android:src="@drawable/toggle_on" />
     </LinearLayout>
 
-    <FrameLayout
+    <TextView
+        android:id="@+id/pcPath"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_marginTop="16dp"
-        android:layout_weight="1">
-
-        <ScrollView
-            android:id="@+id/pcFileScroll"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:fillViewport="true"
-            android:focusable="false"
-            android:focusableInTouchMode="false">
-
-            <LinearLayout
-                android:id="@+id/pcFileColumn"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical" />
-        </ScrollView>
-
-        <TextView
-            android:id="@+id/pcEmptyText"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:gravity="center"
-            android:textColor="@color/muted"
-            android:textSize="20sp" />
-    </FrameLayout>
-
-    <Button
-        android:id="@+id/pcRefreshButton"
-        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
-        android:background="@drawable/tv_button"
-        android:focusable="true"
-        android:focusableInTouchMode="true"
-        android:paddingStart="28dp"
-        android:paddingTop="14dp"
-        android:paddingEnd="28dp"
-        android:paddingBottom="14dp"
-        android:text="@string/pc_files_refresh"
-        android:textAllCaps="false"
+        android:ellipsize="start"
+        android:maxLines="1"
         android:textColor="@color/text"
-        android:textSize="18sp" />
+        android:textSize="20sp"
+        android:textStyle="bold" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="8dp"
+        android:layout_weight="1"
+        android:orientation="horizontal">
+
+        <FrameLayout
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1">
+
+            <ScrollView
+                android:id="@+id/pcFileScroll"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:fillViewport="true"
+                android:focusable="false"
+                android:focusableInTouchMode="false">
+
+                <LinearLayout
+                    android:id="@+id/pcFileColumn"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+            </ScrollView>
+
+            <TextView
+                android:id="@+id/pcEmptyText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:gravity="center"
+                android:textColor="@color/muted"
+                android:textSize="20sp" />
+        </FrameLayout>
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:layout_marginStart="20dp"
+            android:gravity="center_vertical"
+            android:orientation="vertical">
+
+            <Button
+                android:id="@+id/pcSearchButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="260dp"
+                android:background="@drawable/tv_button"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
+                android:nextFocusDown="@id/pcRefreshButton"
+                android:nextFocusLeft="@id/hideAudioToggle"
+                android:nextFocusRight="@id/hideAudioToggle"
+                android:nextFocusUp="@id/hideAudioToggle"
+                android:paddingStart="28dp"
+                android:paddingTop="14dp"
+                android:paddingEnd="28dp"
+                android:paddingBottom="14dp"
+                android:text="@string/search_button"
+                android:textAllCaps="false"
+                android:textColor="@color/text"
+                android:textSize="18sp" />
+
+            <Button
+                android:id="@+id/pcRefreshButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="260dp"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/tv_button"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
+                android:nextFocusDown="@id/pcRefreshButton"
+                android:nextFocusLeft="@id/hideAudioToggle"
+                android:nextFocusRight="@id/hideAudioToggle"
+                android:nextFocusUp="@id/pcSearchButton"
+                android:paddingStart="28dp"
+                android:paddingTop="14dp"
+                android:paddingEnd="28dp"
+                android:paddingBottom="14dp"
+                android:text="@string/pc_files_refresh"
+                android:textAllCaps="false"
+                android:textColor="@color/text"
+                android:textSize="18sp" />
+        </LinearLayout>
+    </LinearLayout>
 </LinearLayout>

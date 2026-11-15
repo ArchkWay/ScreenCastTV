@@ -4,4 +4,9 @@
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:windowFullscreen">true</item>
     </style>
+
+    <!-- Поля вокруг кадра должны быть чёрными, иначе синий фон приложения лезет в картинку. -->
+    <style name="Theme.ScreenCastTV.Player" parent="Theme.ScreenCastTV">
+        <item name="android:windowBackground">@color/player_bg</item>
+    </style>
 </resources>

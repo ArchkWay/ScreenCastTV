@@ -35,12 +35,13 @@ if not exist "dist\ScreenCastTV.exe" (
 )
 
 mkdir "..\сборки\Windows" 2>nul
+copy /Y "dist\ScreenCastTV.exe" "ScreenCastTV.exe" >nul
 copy /Y "dist\ScreenCastTV.exe" "..\сборки\Windows\ScreenCastTV.exe" >nul
 copy /Y "dist\ScreenCastTV.exe" "..\сборки\ScreenCastTV.exe" >nul
 copy /Y "ScreenCastTV.apk" "..\сборки\ScreenCastTV.apk" >nul
 copy /Y "ScreenCastTV.apk" "..\сборки\Windows\ScreenCastTV.apk" >nul
 
 echo.
-echo Готово: сборки\Windows\ScreenCastTV.exe
+echo Готово: windows-sender\ScreenCastTV.exe
 echo Внутри exe есть APK. FFmpeg скачается сам при первой трансляции.
 pause

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Трансляция с ПК</string>
+    <string name="version_label">версия %1$s</string>
     <string name="title">Трансляция экрана компьютера</string>
     <string name="hint">Откройте ScreenCast на компьютере\nв той же Wi‑Fi сети</string>
     <string name="hint_home">Трансляция экрана, фильмы с компьютера по сети или уже скопированные файлы</string>
@@ -15,7 +16,7 @@
     <string name="files_hint">OK — открыть файл, вправо — удалить его. Назад — выйти.</string>
     <string name="pc_files_button">Смотреть с компьютера</string>
     <string name="pc_files_title">Фильмы на компьютере</string>
-    <string name="pc_files_hint">Играет прямо с компьютера, копировать не нужно. OK — смотреть, Назад — выйти.</string>
+    <string name="pc_files_hint">Играет прямо с компьютера, копировать не нужно. Влево или вправо — поиск и обновление. Назад — на уровень выше.</string>
     <string name="pc_files_pc">Компьютер: %1$s (%2$s)</string>
     <string name="pc_files_no_pc_short">Компьютер не найден</string>
     <string name="pc_files_searching">Ищу компьютер в сети…\nОткройте на компьютере ScreenCastTV и выберите папку с фильмами</string>
@@ -24,7 +25,19 @@
     <string name="pc_files_empty">Фильмов нет.\nВыберите на компьютере папку с фильмами</string>
     <string name="pc_files_empty_audio">Нет видео и музыки.\nВыберите на компьютере папку с файлами</string>
     <string name="pc_files_refresh">Обновить список</string>
+    <string name="search_button">Поиск</string>
+    <string name="search_title">Поиск файла</string>
+    <string name="search_hint">Наберите название на клавиатуре</string>
+    <string name="search_empty">Ничего не нашлось</string>
+    <string name="search_query_empty">Название…</string>
+    <string name="search_space">пробел</string>
+    <string name="search_clear">стереть</string>
     <string name="pc_files_hide_audio">скрыть аудио</string>
+    <string name="pc_files_root">Каталог</string>
+    <string name="pc_files_folder_videos">папка · %1$d видео</string>
+    <string name="pc_files_folder_audios">папка · %1$d аудио</string>
+    <string name="pc_files_folder_both">папка · %1$d видео · %2$d аудио</string>
+    <string name="pc_files_folder_empty">В этой папке пусто.\nНазад — на уровень выше</string>
     <string name="pc_files_meta">%1$s · по сети</string>
     <string name="pc_files_meta_audio">%1$s · аудио · по сети</string>
     <string name="files_space">Свободно %1$s из %2$s</string>
@@ -33,13 +46,32 @@
     <string name="files_need_permission">Разрешите доступ к файлам на ТВ</string>
     <string name="files_unsupported">Этот тип файла здесь не открывается</string>
     <string name="files_meta">%1$s · %2$s</string>
-    <string name="player_hint">← → 15 с</string>
+    <string name="player_hint">← → 10 с, удерживайте — быстрая перемотка</string>
+    <string name="player_hint_voice">↓ озвучка · ← → перемотка</string>
+    <string name="player_voice_button">Озвучка</string>
+    <string name="player_error">Воспроизведение прервалось. Место просмотра сохранено — откройте файл заново</string>
+    <string name="player_prepare">Подготовка файла…</string>
+    <string name="player_prepare_progress">Подготовка файла… %1$d%%</string>
+    <string name="player_prepare_failed">Не удалось подготовить файл</string>
+    <string name="player_voice_title">Озвучка</string>
+    <string name="player_voice_embedded">Встроенная</string>
+    <string name="player_voice_found">Найдено озвучек: %1$d</string>
+    <string name="player_voice_prepare">Подготовка озвучки…</string>
+    <string name="player_voice_prepare_progress">Подготовка озвучки… %1$d%%</string>
+    <string name="player_voice_failed">Озвучка не запустилась. Кнопка «Озвучка» — выбрать другую</string>
+    <string name="rt_title">RuTracker — торрент скачает компьютер</string>
+    <string name="rt_status_proxied">%1$s  ·  через компьютер, ОК — клик, стрелки — курсор</string>
+    <string name="rt_status_direct">%1$s  ·  напрямую (ПК не найден), ОК — клик</string>
+    <string name="rt_login_title">Вход в RuTracker</string>
+    <string name="rt_login_message">Можно войти со своим аккаунтом прямо на странице сайта. Или продолжить без входа — приложение использует встроенный аккаунт.</string>
+    <string name="rt_login_guest">Продолжить без входа</string>
+    <string name="rt_login_self">Войду сам</string>
+    <string name="rt_no_pc">Компьютер не найден — откройте программу ScreenCast на ПК</string>
+    <string name="rt_sending">Отправляю на «%1$s»…</string>
+    <string name="rt_sent">Готово: компьютер «%1$s» начал закачку</string>
+    <string name="rt_failed">Не получилось передать на компьютер</string>
     <string name="player_pause">Пауза</string>
     <string name="player_play">Играет</string>
-    <string name="player_seek_back">«  %1$d с</string>
-    <string name="player_seek_forward">%1$d с  »</string>
-    <string name="player_seek_back_min">«  %1$d мин</string>
-    <string name="player_seek_forward_min">%1$d мин  »</string>
     <string name="player_time">%1$s / %2$s</string>
     <string name="files_delete">Удалить</string>
     <string name="files_delete_all">Удалить все</string>
@@ -53,4 +85,11 @@
     <string name="files_deleted_one">Удалено: %1$s</string>
     <string name="files_deleted_all">Удалено файлов: %1$d</string>
     <string name="files_delete_fail">Не удалось удалить файл</string>
+    <string name="files_delete_need_all">Разрешите доступ ко всем файлам — иначе ТВ не даёт их стереть</string>
+    <string name="files_deleting">Удаляю…</string>
+    <string name="files_delete_fail_reason">Телевизор не отдал файл: %1$s</string>
+    <string name="files_delete_declined">удаление не подтверждено</string>
+    <string name="files_delete_no_dialog">система не показала подтверждение</string>
+    <string name="files_delete_open_settings">Открыть настройки</string>
+    <string name="files_delete_no_settings">На этом ТВ нет экрана «Доступ ко всем файлам»</string>
 </resources>

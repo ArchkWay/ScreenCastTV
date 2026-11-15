@@ -3,19 +3,26 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+import winreg
 import zipfile
+from ctypes import wintypes
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import tkinter as tk
@@ -25,6 +32,7 @@ STREAM_PORT = 4789
 DISCOVERY_PORT = 4791
 AUDIO_UDP_PORT = 4792
 MEDIA_PORT = 4793
+APP_VERSION = 31
 MAGIC = "SC01"
 MAGIC_PC = "SCPC"
 CREATE_NO_WINDOW = 0x08000000
@@ -32,6 +40,10 @@ FFMPEG_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 ADB_ZIP = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", ".")) / "ScreenCastTV"
 SETTINGS_FILE = APP_DIR / "settings.json"
+SETTINGS_FORMAT = 2
+SAVED_TVS_LIMIT = 24
+WINDOW_TITLE = f"ScreenCast — трансляция на ТВ — версия {APP_VERSION}"
+INSTANCE_MUTEX = "Local\\ScreenCastTV.sender"
 TV_PACKAGE = "com.screencast.tv"
 TV_ACTIVITY = "com.screencast.tv/.MainActivity"
 TV_FOLDERS = {
@@ -40,6 +52,10 @@ TV_FOLDERS = {
     "Музыка": "/sdcard/Music",
     "Фото": "/sdcard/Pictures",
 }
+
+PREVIEW_WIDTH = 320
+PREVIEW_EVERY_S = 4.0
+PREVIEW_RETRY_S = 10.0
 
 PRESETS = {
     "Плавное — 1080p 60 кадр/с": (1920, 1080, 60, "12M"),
@@ -72,7 +88,7 @@ def list_item_ip(item: str) -> str | None:
 
 
 def load_settings() -> dict:
-    empty: dict = {"last_ip": "", "tvs": [], "share_dir": ""}
+    empty: dict = {"last_ip": "", "tvs": [], "share_dir": "", "stay_awake": False}
     if not SETTINGS_FILE.exists():
         return empty
     try:
@@ -81,6 +97,14 @@ def load_settings() -> dict:
         return empty
     if not isinstance(data, dict):
         return empty
+    if int(data.get("format") or 0) < SETTINGS_FORMAT:
+        # Старые списки набиты мусором: порт 5555 «отвечал» за всю подсеть.
+        return {
+            "last_ip": "",
+            "tvs": [],
+            "share_dir": str(data.get("share_dir") or "").strip(),
+            "stay_awake": bool(data.get("stay_awake")),
+        }
     tvs = []
     for item in data.get("tvs") or []:
         if not isinstance(item, dict):
@@ -93,18 +117,526 @@ def load_settings() -> dict:
         except (TypeError, ValueError):
             port = STREAM_PORT
         name = str(item.get("name") or "ТВ").strip() or "ТВ"
+        if not is_home_lan_ip(ip):
+            continue
         tvs.append({"ip": ip, "name": name, "port": port})
     last_ip = normalize_tv_ip(str(data.get("last_ip") or "")) or ""
+    if last_ip and not is_home_lan_ip(last_ip):
+        last_ip = tvs[0]["ip"] if tvs else ""
     share_dir = str(data.get("share_dir") or "").strip()
-    return {"last_ip": last_ip, "tvs": tvs, "share_dir": share_dir}
+    return {
+        "last_ip": last_ip,
+        "tvs": tvs,
+        "share_dir": share_dir,
+        "stay_awake": bool(data.get("stay_awake")),
+    }
 
 
-def write_settings(last_ip: str, tvs: list[dict], share_dir: str = "") -> None:
+def write_settings(
+    last_ip: str,
+    tvs: list[dict],
+    share_dir: str = "",
+    stay_awake: bool = False,
+) -> None:
     APP_DIR.mkdir(parents=True, exist_ok=True)
-    payload = {"last_ip": last_ip, "tvs": tvs, "share_dir": share_dir}
+    payload = {
+        "format": SETTINGS_FORMAT,
+        "last_ip": last_ip,
+        "tvs": tvs[:SAVED_TVS_LIMIT],
+        "share_dir": share_dir,
+        "stay_awake": bool(stay_awake),
+    }
     tmp = SETTINGS_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(SETTINGS_FILE)
+
+
+class SystemStayAwake:
+    """Не даёт ПК уснуть, пока ТВ читает файл или пока это включено галочкой.
+
+    SetThreadExecutionState действует только на вызвавший поток и сбрасывается
+    вместе с ним, поэтому все переключения уходят в один долгоживущий поток:
+    иначе запрет сна умирал бы вместе с обработчиком HTTP-запроса.
+    """
+
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._streams = 0
+        self._pinned = False
+        self._changed = threading.Event()
+        threading.Thread(target=self._run, name="screencast-awake", daemon=True).start()
+
+    def hold(self) -> None:
+        with self._lock:
+            self._streams += 1
+        self._changed.set()
+
+    def release(self) -> None:
+        with self._lock:
+            self._streams = max(0, self._streams - 1)
+        self._changed.set()
+
+    def pin(self, on: bool) -> None:
+        """Держать ПК бодрым постоянно, независимо от трансляции."""
+        with self._lock:
+            self._pinned = bool(on)
+        self._changed.set()
+
+    def _wanted(self) -> bool:
+        with self._lock:
+            return self._pinned or self._streams > 0
+
+    def _run(self) -> None:
+        applied = False
+        while True:
+            self._changed.wait()
+            self._changed.clear()
+            want = self._wanted()
+            if want == applied:
+                continue
+            flags = self.ES_CONTINUOUS
+            if want:
+                flags |= self.ES_SYSTEM_REQUIRED
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(flags)
+            except Exception:
+                continue
+            applied = want
+
+
+STAY_AWAKE = SystemStayAwake()
+
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "ScreenCastTV"
+
+
+def autostart_command() -> str:
+    """Строка запуска для автозагрузки: сразу в трей, чтобы окно не мешало входу в систему."""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}" --tray'
+    runner = Path(sys.executable).with_name("pythonw.exe")
+    if not runner.exists():
+        runner = Path(sys.executable)
+    return f'"{runner}" "{Path(__file__).resolve()}" --tray'
+
+
+def autostart_value() -> str:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, AUTOSTART_NAME)
+    except OSError:
+        return ""
+    return str(value).strip()
+
+
+def set_autostart(on: bool) -> None:
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+        if on:
+            winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+            return
+        try:
+            winreg.DeleteValue(key, AUTOSTART_NAME)
+        except FileNotFoundError:
+            pass
+
+_LRESULT = ctypes.c_ssize_t
+_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_WM_TRAY = 0x8001
+_WM_COMMAND = 0x0111
+_WM_DESTROY = 0x0002
+_WM_LBUTTONUP = 0x0202
+_WM_LBUTTONDBLCLK = 0x0203
+_WM_RBUTTONUP = 0x0205
+_ID_OPEN = 1001
+_ID_FIND = 1002
+_ID_QUIT = 1003
+
+
+def _smooth(edge: float) -> float:
+    edge = max(0.0, min(1.0, edge))
+    return edge * edge * (3.0 - 2.0 * edge)
+
+
+def _round_rect_cover(px: float, py: float, x0: float, y0: float, x1: float, y1: float, radius: float) -> float:
+    cx = (x0 + x1) * 0.5
+    cy = (y0 + y1) * 0.5
+    half_w = (x1 - x0) * 0.5
+    half_h = (y1 - y0) * 0.5
+    dx = abs(px - cx) - half_w + radius
+    dy = abs(py - cy) - half_h + radius
+    outside = math.hypot(max(dx, 0.0), max(dy, 0.0))
+    inside = min(max(dx, dy), 0.0)
+    return _smooth(0.65 - (outside + inside - radius))
+
+
+def _disk_cover(px: float, py: float, cx: float, cy: float, radius: float) -> float:
+    return _smooth(radius + 0.55 - math.hypot(px - cx, py - cy))
+
+
+def _ring_cover(px: float, py: float, cx: float, cy: float, radius: float, width: float, a0: float, a1: float) -> float:
+    dx = px - cx
+    dy = cy - py
+    dist = math.hypot(dx, dy)
+    if dist < 0.001:
+        return 0.0
+    ang = math.degrees(math.atan2(dy, dx))
+    span = (a1 - a0) % 360.0
+    delta = (ang - a0) % 360.0
+    if delta > span:
+        return 0.0
+    radial = _smooth(width * 0.5 + 0.55 - abs(dist - radius))
+    cap = min(delta, span - delta, 8.0) / 1.2
+    return radial * _smooth(cap)
+
+
+def paint_app_icon(size: int = 64) -> bytes:
+    """Синий значок с символом трансляции. Пиксели — BGRA с заранее умноженной альфой."""
+    straight = [(0, 0, 0, 0)] * (size * size)
+
+    def blend(x: int, y: int, red: int, green: int, blue: int, alpha: float) -> None:
+        if alpha <= 0.004 or not (0 <= x < size and 0 <= y < size):
+            return
+        index = y * size + x
+        dr, dg, db, da = straight[index]
+        src_a = max(0.0, min(1.0, alpha))
+        dst_a = da / 255.0
+        out_a = src_a + dst_a * (1.0 - src_a)
+        if out_a <= 0.001:
+            return
+        straight[index] = (
+            int((red * src_a + dr * dst_a * (1.0 - src_a)) / out_a),
+            int((green * src_a + dg * dst_a * (1.0 - src_a)) / out_a),
+            int((blue * src_a + db * dst_a * (1.0 - src_a)) / out_a),
+            int(out_a * 255),
+        )
+
+    def stamp(cover, red: int, green: int, blue: int) -> None:
+        for y in range(size):
+            for x in range(size):
+                amount = 0.0
+                for sy in (0.25, 0.75):
+                    for sx in (0.25, 0.75):
+                        amount += cover(x + sx, y + sy)
+                blend(x, y, red, green, blue, amount / 4.0)
+
+    margin = size * 0.06
+    radius = size * 0.28
+    stamp(
+        lambda px, py: _round_rect_cover(px, py, margin, margin, size - margin, size - margin, radius),
+        91,
+        140,
+        255,
+    )
+    gloss = size * 0.14
+    stamp(
+        lambda px, py: _round_rect_cover(
+            px, py, margin + size * 0.08, margin + size * 0.07, size - margin - size * 0.08, margin + gloss, gloss * 0.45
+        ) * 0.28,
+        255,
+        255,
+        255,
+    )
+    origin_x = size * 0.34
+    origin_y = size * 0.66
+    stroke = max(1.6, size * 0.075)
+    stamp(lambda px, py: _disk_cover(px, py, origin_x, origin_y, stroke * 0.72), 255, 255, 255)
+    stamp(
+        lambda px, py: _ring_cover(px, py, origin_x, origin_y, size * 0.22, stroke, 18, 72),
+        255,
+        255,
+        255,
+    )
+    stamp(
+        lambda px, py: _ring_cover(px, py, origin_x, origin_y, size * 0.40, stroke, 18, 72),
+        255,
+        255,
+        255,
+    )
+    raw = bytearray(size * size * 4)
+    for index, (red, green, blue, alpha) in enumerate(straight):
+        scale = alpha / 255.0
+        raw[index * 4] = int(blue * scale)
+        raw[index * 4 + 1] = int(green * scale)
+        raw[index * 4 + 2] = int(red * scale)
+        raw[index * 4 + 3] = alpha
+    return bytes(raw)
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _ICONINFO(ctypes.Structure):
+    _fields_ = [
+        ("fIcon", wintypes.BOOL),
+        ("xHotspot", wintypes.DWORD),
+        ("yHotspot", wintypes.DWORD),
+        ("hbmMask", wintypes.HBITMAP),
+        ("hbmColor", wintypes.HBITMAP),
+    ]
+
+
+def app_icon_handle(size: int = 64) -> int:
+    """Свой значок для трея. 0, если Windows не принял картинку."""
+    user32 = ctypes.windll.user32
+    gdi = ctypes.windll.gdi32
+    pixels = paint_app_icon(size)
+    header = _BITMAPINFOHEADER()
+    header.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+    header.biWidth = size
+    header.biHeight = -size
+    header.biPlanes = 1
+    header.biBitCount = 32
+    header.biCompression = 0
+    bits = ctypes.c_void_p()
+    gdi.CreateDIBSection.argtypes = [
+        wintypes.HDC,
+        ctypes.c_void_p,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    gdi.CreateDIBSection.restype = wintypes.HBITMAP
+    color = gdi.CreateDIBSection(None, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+    if not color or not bits:
+        return 0
+    ctypes.memmove(bits, pixels, len(pixels))
+    gdi.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+    gdi.CreateBitmap.restype = wintypes.HBITMAP
+    mask = gdi.CreateBitmap(size, size, 1, 1, None)
+    info = _ICONINFO()
+    info.fIcon = True
+    info.xHotspot = 0
+    info.yHotspot = 0
+    info.hbmColor = color
+    info.hbmMask = mask
+    user32.CreateIconIndirect.argtypes = [ctypes.POINTER(_ICONINFO)]
+    user32.CreateIconIndirect.restype = wintypes.HICON
+    gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    icon = user32.CreateIconIndirect(ctypes.byref(info)) or 0
+    gdi.DeleteObject(color)
+    if mask:
+        gdi.DeleteObject(mask)
+    return int(icon)
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", ctypes.c_ubyte * 16),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", _WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class TrayIcon:
+    """Иконка в трее без лишних библиотек."""
+
+    def __init__(self, on_open, on_find, on_quit) -> None:
+        self.on_open = on_open
+        self.on_find = on_find
+        self.on_quit = on_quit
+        self._hwnd = None
+        self._icon = None
+        self._nid = None
+        self.ok = False
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="screencast-tray", daemon=True)
+        self._wndproc = _WNDPROC(self._wnd_proc)
+
+    def start(self) -> None:
+        self._thread.start()
+        self._ready.wait(3)
+
+    def stop(self) -> None:
+        hwnd = self._hwnd
+        if hwnd:
+            ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
+        self._thread.join(timeout=2)
+
+    def _run(self) -> None:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        shell32 = ctypes.windll.shell32
+        try:
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = _LRESULT
+            user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+            user32.RegisterClassW.restype = wintypes.ATOM
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.HWND,
+                wintypes.HMENU,
+                wintypes.HINSTANCE,
+                wintypes.LPVOID,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+            user32.LoadIconW.restype = wintypes.HICON
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            user32.GetMessageW.restype = ctypes.c_int
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+            shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+            class_name = "ScreenCastTVTray"
+            wc = _WNDCLASSW()
+            wc.lpfnWndProc = self._wndproc
+            wc.hInstance = kernel32.GetModuleHandleW(None)
+            wc.lpszClassName = class_name
+            if not user32.RegisterClassW(ctypes.byref(wc)) and kernel32.GetLastError() != 1410:
+                return
+            hwnd = user32.CreateWindowExW(
+                0, class_name, "ScreenCastTVTray", 0, 0, 0, 0, 0, None, None, wc.hInstance, None
+            )
+            if not hwnd:
+                return
+            self._hwnd = hwnd
+            self._icon = app_icon_handle(64) or user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = hwnd
+            nid.uID = 1
+            nid.uFlags = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000080
+            nid.uCallbackMessage = _WM_TRAY
+            nid.hIcon = self._icon
+            nid.szTip = "ScreenCastTV"
+            added = bool(shell32.Shell_NotifyIconW(0, ctypes.byref(nid)))
+            if not added:
+                nid.cbSize = _NOTIFYICONDATAW.guidItem.offset
+                added = bool(shell32.Shell_NotifyIconW(0, ctypes.byref(nid)))
+            if not added:
+                return
+            nid.uVersion = 4
+            shell32.Shell_NotifyIconW(4, ctypes.byref(nid))
+            self._nid = nid
+            self.ok = True
+            self._ready.set()
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            shell32.Shell_NotifyIconW(2, ctypes.byref(nid))
+        finally:
+            self._ready.set()
+
+    def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == _WM_TRAY:
+            click = int(lparam) & 0xFFFF
+            if click in (_WM_LBUTTONUP, _WM_LBUTTONDBLCLK):
+                self.on_open()
+            elif click == _WM_RBUTTONUP:
+                self._popup()
+            return 0
+        if msg == _WM_COMMAND:
+            cmd = int(wparam) & 0xFFFF
+            if cmd == _ID_OPEN:
+                self.on_open()
+            elif cmd == _ID_FIND:
+                self.on_find()
+            elif cmd == _ID_QUIT:
+                self.on_quit()
+            return 0
+        if msg == _WM_DESTROY:
+            ctypes.windll.user32.PostQuitMessage(0)
+            return 0
+        return ctypes.windll.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _popup(self) -> None:
+        user32 = ctypes.windll.user32
+        user32.CreatePopupMenu.restype = wintypes.HMENU
+        user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.TrackPopupMenu.argtypes = [
+            wintypes.HMENU,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            ctypes.c_void_p,
+        ]
+        user32.TrackPopupMenu.restype = wintypes.BOOL
+        user32.DestroyMenu.argtypes = [wintypes.HMENU]
+        menu = user32.CreatePopupMenu()
+        user32.AppendMenuW(menu, 0, _ID_OPEN, "Открыть")
+        user32.AppendMenuW(menu, 0, _ID_FIND, "Найти ТВ")
+        user32.AppendMenuW(menu, 0x0800, 0, None)
+        user32.AppendMenuW(menu, 0, _ID_QUIT, "Выход")
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.SetForegroundWindow(self._hwnd)
+        user32.TrackPopupMenu(menu, 0, pt.x, pt.y, 0, self._hwnd, None)
+        user32.DestroyMenu(menu)
+
+
+def activate_existing_instance() -> bool:
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, False, INSTANCE_MUTEX)
+    if not handle:
+        return False
+    activate_existing_instance._handle = handle
+    if kernel32.GetLastError() != 183:
+        return False
+    user32 = ctypes.windll.user32
+    for _ in range(6):
+        hwnd = user32.FindWindowW(None, WINDOW_TITLE)
+        if hwnd:
+            user32.ShowWindow(hwnd, 9)
+            user32.SetForegroundWindow(hwnd)
+            return True
+        time.sleep(0.15)
+    return True
 
 
 def parse_drop_paths(root: tk.Misc, data) -> list[str]:
@@ -211,6 +743,8 @@ def download_ffmpeg(log) -> Path:
 def find_apk() -> Path | None:
     here = app_dir()
     bundled = bundle_dir()
+    found: list[Path] = []
+    seen: set[str] = set()
     for candidate in (
         bundled / "ScreenCastTV.apk",
         here / "ScreenCastTV.apk",
@@ -221,22 +755,21 @@ def find_apk() -> Path | None:
         here.parent / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk",
         here.parent / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk",
     ):
-        if candidate.is_file():
-            return candidate
-    return None
+        if not candidate.is_file():
+            continue
+        key = str(candidate.resolve()).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(candidate)
+    if not found:
+        return None
+    return max(found, key=lambda path: apk_version_code(path) or 0)
 
 
 def find_adb() -> Path | None:
     bundled = APP_DIR / "platform-tools" / "adb.exe"
-    if bundled.is_file():
-        return bundled
-    which = shutil.which("adb")
-    if which:
-        return Path(which)
-    sdk = Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk" / "platform-tools" / "adb.exe"
-    if sdk.is_file():
-        return sdk
-    return None
+    return bundled if bundled.is_file() else None
 
 
 def download_adb(log) -> Path:
@@ -417,7 +950,73 @@ def tv_serial(ip: str) -> str:
     return ip if ":" in ip else f"{ip}:5555"
 
 
+def plain_tv_name(name: str) -> str:
+    """SSDP присылает технический баннер вместо имени — человеку он ничего не говорит."""
+    text = (name or "").strip()
+    if not text:
+        return ""
+    banner = ("/" in text) or ("upnp" in text.lower()) or ("sdk" in text.lower())
+    return "" if banner else text
+
+
+def tv_model_name(ip: str) -> str:
+    """Настоящее имя телевизора по ADB, например MiTV-MOOQ1."""
+    ready = adb_ready(ip)
+    if ready is None:
+        return ""
+    out = adb_run(ready[0], ["-s", ready[1], "shell", "getprop", "ro.product.model"], timeout=6)
+    return (out.stdout or "").strip().splitlines()[0].strip() if (out.stdout or "").strip() else ""
+
+
+def adb_ready(ip: str) -> tuple[Path, str] | None:
+    adb = find_adb()
+    if adb is None:
+        return None
+    serial = tv_serial(ip)
+    state = adb_run(adb, ["-s", serial, "get-state"], timeout=5)
+    if "device" in (state.stdout or "").lower():
+        return adb, serial
+    host = ip.split(":")[0]
+    if not adb_alive(host, 5555, 0.7):
+        return None
+    # Зависшее offline-подключение не даёт подключиться заново, пока его не сбросить.
+    adb_run(adb, ["disconnect", serial], timeout=5)
+    adb_run(adb, ["connect", serial], timeout=8)
+    state = adb_run(adb, ["-s", serial, "get-state"], timeout=5)
+    if "device" in (state.stdout or "").lower():
+        return adb, serial
+    return None
+
+
+def capture_tv_screen(ip: str) -> bytes | None:
+    """Кадр экрана ТВ через ADB. Работает даже когда наше приложение на ТВ закрыто."""
+    ready = adb_ready(ip)
+    if ready is None:
+        return None
+    adb, serial = ready
+    try:
+        shot = subprocess.run(
+            [str(adb), "-s", serial, "exec-out", "screencap", "-p"],
+            capture_output=True,
+            timeout=12,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return None
+    data = shot.stdout or b""
+    if shot.returncode != 0:
+        return None
+    # Оболочка некоторых ТВ (Xiaomi) печатает служебные строки перед картинкой.
+    idx = data.find(b"\x89PNG\r\n\x1a\n")
+    if idx < 0:
+        return None
+    return data[idx:]
+
+
 def ensure_tv_adb(ip: str, log) -> tuple[Path, str] | None:
+    ready = adb_ready(ip)
+    if ready is not None:
+        return ready
     adb = find_adb()
     if adb is None:
         try:
@@ -425,23 +1024,161 @@ def ensure_tv_adb(ip: str, log) -> tuple[Path, str] | None:
         except Exception as e:
             log(f"Не удалось получить ADB: {e}")
             return None
+    host = ip.split(":")[0]
     serial = tv_serial(ip)
-    for _ in range(8):
-        conn = adb_run(adb, ["connect", serial], timeout=15)
+    if not adb_alive(host, 5555, 1.0):
+        log(
+            f"ADB на {host}:5555 не отвечает. На телевизоре: "
+            "Параметры → Для разработчиков → Отладка по сети."
+        )
+        return None
+    adb_run(adb, ["start-server"], timeout=15)
+    log(f"ADB: {adb}")
+    for _ in range(6):
+        conn = adb_run(adb, ["connect", serial], timeout=10)
         text = ((conn.stdout or "") + (conn.stderr or "")).lower()
         msg = (conn.stdout or conn.stderr or "").strip()
         if msg:
             log(msg)
         if "unauthorized" in text or "failed to authenticate" in text:
-            log("На ТВ появится запрос «Разрешить отладку» — нажмите Разрешить.")
+            log("На ТВ нажмите «Разрешить» в запросе отладки.")
             time.sleep(2)
             continue
-        state = adb_run(adb, ["-s", serial, "get-state"], timeout=10)
+        if "unable to connect" in text or "refused" in text or "cannot connect" in text:
+            log(f"ADB не открылся на {serial}. Проверьте «Отладка по сети».")
+            return None
+        state = adb_run(adb, ["-s", serial, "get-state"], timeout=8)
         if "device" in (state.stdout or "").lower():
+            log(f"ТВ подключён по ADB: {serial}")
             return adb, serial
-        time.sleep(2)
-    log("ТВ не пускает ADB. Включите «Отладка по сети» в настройках для разработчиков.")
+        time.sleep(1)
+    log("ADB не подтверждён. На ТВ должен быть диалог «Разрешить отладку».")
     return None
+
+
+def grant_tv_permissions(adb: Path, serial: str, log) -> None:
+    """Без «доступа ко всем файлам» Android 11+ не даёт приложению стирать чужие файлы."""
+    appop = adb_run(
+        adb,
+        ["-s", serial, "shell", "appops", "set", TV_PACKAGE, "MANAGE_EXTERNAL_STORAGE", "allow"],
+        timeout=15,
+    )
+    out = ((appop.stdout or "") + (appop.stderr or "")).strip()
+    if appop.returncode == 0 and not out:
+        log("ТВ: разрешил удаление файлов из приложения.")
+    elif out:
+        log(f"ТВ: доступ ко всем файлам — {out}")
+    for name in (
+        "READ_MEDIA_VIDEO",
+        "READ_MEDIA_AUDIO",
+        "READ_MEDIA_IMAGES",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE",
+    ):
+        adb_run(
+            adb,
+            ["-s", serial, "shell", "pm", "grant", TV_PACKAGE, f"android.permission.{name}"],
+            timeout=15,
+        )
+
+
+_ANDROID_VERSION_CODE = 0x0101021B
+
+
+def _axml_utf8_len(data: bytes, pos: int) -> tuple[int, int]:
+    value = data[pos]
+    pos += 1
+    if value & 0x80:
+        value = ((value & 0x7F) << 8) | data[pos]
+        pos += 1
+    return value, pos
+
+
+def _axml_strings(chunk: bytes) -> list[str]:
+    if len(chunk) < 28 or struct.unpack_from("<H", chunk, 0)[0] != 0x0001:
+        return []
+    _ctype, header_size, _size = struct.unpack_from("<HHI", chunk, 0)
+    count, _styles, flags, strings_start, _styles_start = struct.unpack_from("<5I", chunk, 8)
+    offsets = struct.unpack_from(f"<{count}I", chunk, header_size)
+    utf8 = bool(flags & (1 << 8))
+    strings: list[str] = []
+    for offset in offsets:
+        pos = strings_start + offset
+        if pos >= len(chunk):
+            strings.append("")
+            continue
+        if utf8:
+            _chars, pos = _axml_utf8_len(chunk, pos)
+            byte_len, pos = _axml_utf8_len(chunk, pos)
+            strings.append(chunk[pos:pos + byte_len].decode("utf-8", "replace"))
+            continue
+        char_len = struct.unpack_from("<H", chunk, pos)[0]
+        pos += 2
+        if char_len & 0x8000:
+            char_len = ((char_len & 0x7FFF) << 16) | struct.unpack_from("<H", chunk, pos)[0]
+            pos += 2
+        strings.append(chunk[pos:pos + char_len * 2].decode("utf-16-le", "replace"))
+    return strings
+
+
+def apk_version_code(path: Path) -> int | None:
+    """versionCode из AndroidManifest внутри APK."""
+    try:
+        with zipfile.ZipFile(path) as bundle:
+            manifest = bundle.read("AndroidManifest.xml")
+    except Exception:
+        return None
+    if len(manifest) < 8 or struct.unpack_from("<H", manifest, 0)[0] != 0x0003:
+        return None
+    _ctype, header_size, file_size = struct.unpack_from("<HHI", manifest, 0)
+    strings: list[str] = []
+    name_index: int | None = None
+    pos = header_size
+    limit = min(len(manifest), file_size)
+    while pos + 8 <= limit:
+        ctype, cheader, csize = struct.unpack_from("<HHI", manifest, pos)
+        if csize < 8 or pos + csize > limit:
+            break
+        chunk = manifest[pos:pos + csize]
+        if ctype == 0x0001:
+            strings = _axml_strings(chunk)
+            for index, name in enumerate(strings):
+                if name == "versionCode":
+                    name_index = index
+                    break
+        elif ctype == 0x0180 and name_index is None:
+            count = (csize - cheader) // 4
+            ids = struct.unpack_from(f"<{count}I", chunk, cheader)
+            for index, resource_id in enumerate(ids):
+                if resource_id == _ANDROID_VERSION_CODE:
+                    name_index = index
+                    break
+        elif ctype == 0x0102 and name_index is not None and len(chunk) >= 36:
+            _ns, _el, attr_start, attr_size, attr_count = struct.unpack_from("<IIHHH", chunk, 16)
+            if attr_size >= 20 and attr_count > 0:
+                base = cheader + attr_start
+                for attr in range(attr_count):
+                    at = base + attr * attr_size
+                    if at + 20 > len(chunk):
+                        break
+                    _ans, attr_name, _raw, _vsize, _res0, data_type, data = struct.unpack_from(
+                        "<IIIHBBI", chunk, at
+                    )
+                    if attr_name == name_index and data_type in (0x10, 0x11):
+                        return int(data)
+        pos += csize
+    return None
+
+
+def tv_version_code(adb: Path, serial: str) -> int | None:
+    result = adb_run(adb, ["-s", serial, "shell", "dumpsys", "package", TV_PACKAGE], timeout=20)
+    text = (result.stdout or "") + "\n" + (result.stderr or "")
+    if "Unable to find package" in text or TV_PACKAGE not in text:
+        return None
+    match = re.search(r"versionCode=(\d+)", text)
+    if match is None:
+        return None
+    return int(match.group(1))
 
 
 def install_app_on_tv(ip: str, log) -> bool:
@@ -461,6 +1198,10 @@ def install_app_on_tv(ip: str, log) -> bool:
     ok = inst.returncode == 0 and "success" in out.lower()
     if not ok:
         return False
+    try:
+        grant_tv_permissions(adb, serial, log)
+    except Exception as e:
+        log(f"Права на ТВ: {e}")
     launch = adb_run(
         adb,
         ["-s", serial, "shell", "am", "start", "-n", TV_ACTIVITY],
@@ -612,6 +1353,10 @@ def push_files_to_tv(ip: str, files: list[Path], dest_label: str, log, on_progre
     if ready is None:
         return 0
     adb, serial = ready
+    try:
+        grant_tv_permissions(adb, serial, log)
+    except Exception as e:
+        log(f"Права на ТВ: {e}")
     for folder in TV_FOLDERS.values():
         adb_run(adb, ["-s", serial, "shell", "mkdir", "-p", folder], timeout=15)
     real_files = []
@@ -651,7 +1396,10 @@ def push_files_to_tv(ip: str, files: list[Path], dest_label: str, log, on_progre
 
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".ts", ".m4v", ".3gp"}
-AUDIO_EXTS = {".mp3", ".flac", ".aac", ".wav", ".m4a", ".ogg", ".wma"}
+AUDIO_EXTS = {
+    ".mp3", ".flac", ".aac", ".wav", ".m4a", ".ogg", ".wma",
+    ".ac3", ".eac3", ".dts", ".mka", ".opus",
+}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 MEDIA_TYPES = {
     ".mp4": "video/mp4",
@@ -669,6 +1417,11 @@ MEDIA_TYPES = {
     ".m4a": "audio/mp4",
     ".ogg": "audio/ogg",
     ".wma": "audio/x-ms-wma",
+    ".ac3": "audio/ac3",
+    ".eac3": "audio/eac3",
+    ".dts": "audio/vnd.dts",
+    ".mka": "audio/x-matroska",
+    ".opus": "audio/opus",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".png": "image/png",
@@ -703,6 +1456,9 @@ def scan_playable(folder: Path, limit: int = 800) -> list[Path]:
         for name in names:
             if name.startswith("."):
                 continue
+            lower = name.lower()
+            if lower.endswith((".crdownload", ".part", ".tmp", ".download", ".!qb", ".aria2")):
+                continue
             path = Path(root) / name
             if path.suffix.lower() not in allowed:
                 continue
@@ -721,6 +1477,696 @@ def local_ip_for(target: str) -> str:
         return ""
     finally:
         sock.close()
+
+
+def tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+_ADB_CNXN = 0x4E584E43
+_ADB_AUTH = 0x48545541
+_ADB_HELLO = b"host::screencasttv\x00"
+
+
+def _adb_message(command: int, arg0: int, arg1: int, payload: bytes) -> bytes:
+    checksum = sum(payload) & 0xFFFFFFFF
+    header = struct.pack(
+        "<6I", command, arg0, arg1, len(payload), checksum, command ^ 0xFFFFFFFF
+    )
+    return header + payload
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes | None:
+    data = b""
+    while len(data) < size:
+        try:
+            part = sock.recv(size - len(data))
+        except OSError:
+            return None
+        if not part:
+            return None
+        data += part
+    return data
+
+
+def adb_alive(host: str, port: int = 5555, timeout: float = 0.7) -> bool:
+    """Настоящий ADB, а не просто «открытый» порт.
+
+    Антивирусы, VPN и Docker-прокси на Windows отвечают на connect за любой адрес
+    подсети, поэтому проверки порта недостаточно — нужен ADB-хендшейк. Эхо-прокси
+    отсекаем тем, что устройство обязано вернуть свой баннер, а не наш запрос.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, port))
+        sock.sendall(_adb_message(_ADB_CNXN, 0x01000000, 256 * 1024, _ADB_HELLO))
+        header = _recv_exact(sock, 24)
+        if header is None:
+            return False
+        command, _, _, length, _, magic = struct.unpack("<6I", header)
+        if magic != (command ^ 0xFFFFFFFF):
+            return False
+        if command == _ADB_AUTH:
+            return True
+        if command != _ADB_CNXN:
+            return False
+        banner = _recv_exact(sock, length) if 0 < length <= 4096 else b""
+        return bool(banner) and banner != _ADB_HELLO and b"::" in banner
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def is_home_lan_ip(ip: str) -> bool:
+    """Обычный домашний Wi‑Fi/LAN. Не Docker, не WSL, не Hyper-V, не эмулятор."""
+    host = normalize_tv_ip(ip)
+    if not host:
+        return False
+    if host.startswith("10.0.2."):
+        return False  # стандартная внутренняя сеть эмулятора Android (QEMU)
+    if host.startswith("192.168."):
+        third = int(host.split(".")[2])
+        return third not in (56, 137)
+    return host.startswith("10.")
+
+
+def local_ipv4s() -> list[str]:
+    found: list[str] = []
+    for target in ("8.8.8.8", "1.1.1.1"):
+        ip = local_ip_for(target)
+        if ip and ip not in found and not ip.startswith("127."):
+            found.append(ip)
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip not in found:
+                found.append(ip)
+    except OSError:
+        pass
+    return [ip for ip in found if not ip.startswith("169.254.") and is_home_lan_ip(ip)]
+
+
+def subnet_hosts(ip: str) -> list[str]:
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return []
+    prefix = ".".join(parts[:3])
+    try:
+        mine = int(parts[3])
+    except ValueError:
+        return []
+    return [f"{prefix}.{i}" for i in range(1, 255) if i != mine]
+
+
+_TV_HINTS = (
+    "tv", "android", "google", "bravia", "webos", "tizen", "roku",
+    "chromecast", "dlnadoc", "smart", "firetv", "xiaomi", "sony",
+    "samsung", "philips", "hisense", "media renderer", "mediarenderer",
+)
+
+
+def _ssdp_headers(text: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for line in text.splitlines()[1:]:
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        headers[key.strip().lower()] = value.strip()
+    return headers
+
+
+def _ssdp_name(headers: dict[str, str]) -> str:
+    raw = headers.get("server") or headers.get("st") or "ТВ"
+    name = re.sub(r"UPnP/\d+(\.\d+)?", "", raw, flags=re.I)
+    name = re.sub(r"\s+", " ", name).strip(" /-")
+    return (name[:48] if name else "ТВ")
+
+
+def _ssdp_is_tv(headers: dict[str, str], raw: str) -> bool:
+    blob = (" ".join(headers.values()) + " " + raw).lower()
+    return any(hint in blob for hint in _TV_HINTS)
+
+
+def _ssdp_payload(st: str) -> bytes:
+    return (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        "MAN: \"ssdp:discover\"\r\n"
+        "MX: 2\r\n"
+        f"ST: {st}\r\n"
+        "\r\n"
+    ).encode("ascii")
+
+
+def ssdp_discover(seconds: float = 2.0) -> dict[str, str]:
+    found: dict[str, str] = {}
+    locals_ = local_ipv4s() or [""]
+    deadline = time.time() + seconds
+    sockets: list[socket.socket] = []
+    try:
+        for local in locals_:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.settimeout(0.3)
+            try:
+                if local:
+                    sock.bind((local, 0))
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+            except OSError:
+                sock.close()
+                continue
+            sockets.append(sock)
+            for st in ("ssdp:all", "upnp:rootdevice", "urn:schemas-upnp-org:device:MediaRenderer:1"):
+                try:
+                    sock.sendto(_ssdp_payload(st), ("239.255.255.250", 1900))
+                except OSError:
+                    pass
+        while time.time() < deadline and sockets:
+            for sock in sockets:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    continue
+                ip = normalize_tv_ip(addr[0])
+                if not ip or not is_home_lan_ip(ip):
+                    continue
+                text = data.decode("utf-8", errors="ignore")
+                headers = _ssdp_headers(text)
+                if not _ssdp_is_tv(headers, text):
+                    continue
+                found[ip] = _ssdp_name(headers)
+    finally:
+        for sock in sockets:
+            sock.close()
+    return found
+
+
+SCAN_SANE_LIMIT = 12
+
+
+def scan_adb_hosts(timeout: float = 0.7) -> tuple[set[str], bool]:
+    """Ищет в подсети устройства с ADB. Второе значение — «сеть врёт про порты»."""
+    hosts: list[str] = []
+    seen: set[str] = set()
+    for ip in local_ipv4s():
+        if not is_home_lan_ip(ip):
+            continue
+        for host in subnet_hosts(ip):
+            if host not in seen:
+                seen.add(host)
+                hosts.append(host)
+    found: set[str] = set()
+    if not hosts:
+        return found, False
+    with ThreadPoolExecutor(max_workers=96) as pool:
+        futs = {pool.submit(adb_alive, host, 5555, timeout): host for host in hosts}
+        for fut in as_completed(futs):
+            if fut.result():
+                found.add(futs[fut])
+    if len(found) > SCAN_SANE_LIMIT:
+        return set(), True
+    return found, False
+
+
+_MATROSKA_SUFFIXES = {".mkv", ".mka", ".mks", ".mk3d", ".webm"}
+_HEADER_PATCHES: dict[tuple[str, int, int], tuple[int, bytes] | None] = {}
+_HEADER_PATCH_LOCK = threading.Lock()
+_NEED_MORE = object()
+
+
+def matroska_header_patch(path: Path) -> tuple[int, bytes] | None:
+    """Правка начала MKV: в первый SeekHead добавляется прямая ссылка на Cues.
+
+    Старые сборки оставляют в начале только ссылку на второй SeekHead в конце файла.
+    Media3 до кластеров тот хвост не открывает, помечает ролик как неперематываемый,
+    и любой seek уходит в ноль. Размер файла и смещения кластеров не меняются.
+    """
+    try:
+        if path.suffix.lower() not in _MATROSKA_SUFFIXES:
+            return None
+        stat = path.stat()
+    except OSError:
+        return None
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    with _HEADER_PATCH_LOCK:
+        if key in _HEADER_PATCHES:
+            return _HEADER_PATCHES[key]
+    try:
+        patch = _matroska_cues_patch(path, stat.st_size)
+    except OSError:
+        return None
+    except Exception:
+        patch = None
+    with _HEADER_PATCH_LOCK:
+        if len(_HEADER_PATCHES) > 128:
+            _HEADER_PATCHES.clear()
+        _HEADER_PATCHES[key] = patch
+    return patch
+
+
+def _matroska_cues_patch(path: Path, file_size: int) -> tuple[int, bytes] | None:
+    if file_size < 64:
+        return None
+    with path.open("rb") as handle:
+        blob = bytearray()
+        plan: object = _NEED_MORE
+        while plan is _NEED_MORE:
+            if len(blob) >= file_size or len(blob) >= 4 * 1024 * 1024:
+                return None
+            chunk = handle.read(min(64 * 1024, file_size - len(blob)))
+            if not chunk:
+                return None
+            blob.extend(chunk)
+            plan = _plan_header_patch(blob, file_size)
+        if plan is None:
+            return None
+        region_at, region_end, entries, chains, segment_data = plan
+        cues_rel = _resolve_cues_offset(handle, file_size, segment_data, chains)
+        if cues_rel is None:
+            return None
+        cues_abs = segment_data + cues_rel
+        if region_at <= cues_abs < region_end:
+            return None
+        if not _is_cues_element(handle, cues_abs, file_size):
+            return None
+        length = region_end - region_at
+        patched = _fit_seek_head(_entries_with_cues(entries, cues_rel), length)
+        if patched is None:
+            patched = _fit_seek_head([(0x1C53BB6B, cues_rel)], length)
+        if patched is None or not _patch_checks_out(blob, region_at, region_end, patched, cues_rel):
+            return None
+        return region_at, patched
+
+
+def _plan_header_patch(blob: bytearray, file_size: int):
+    if len(blob) < 32:
+        return _NEED_MORE
+    pos = 0
+    segment = None
+    while pos + 4 <= len(blob):
+        element = _element_at(blob, pos)
+        if element is None:
+            return _NEED_MORE
+        eid, _start, data, end, unknown = element
+        if eid == 0x1A45DFA3:
+            if unknown or end > file_size:
+                return None
+            if end > len(blob):
+                return _NEED_MORE
+            kind = _doctype(blob, data, end)
+            if kind is not None and kind not in {"matroska", "webm"}:
+                return None
+            pos = end
+            continue
+        if eid == 0x18538067:
+            segment = element
+            break
+        if unknown or end > file_size:
+            return None
+        if end > len(blob):
+            return _NEED_MORE
+        pos = end
+    if segment is None:
+        return _NEED_MORE if len(blob) < file_size else None
+    _eid, _start, segment_data, segment_end, segment_unknown = segment
+    if segment_unknown:
+        segment_end = file_size
+    elif segment_end > file_size:
+        return None
+    pos = segment_data
+    region_at = None
+    region_end = None
+    entries = None
+    chains: list[int] = []
+    while pos < segment_end:
+        element = _element_at(blob, pos)
+        if element is None:
+            return _NEED_MORE
+        eid, start, data, end, unknown = element
+        if unknown or end > file_size:
+            return None
+        if eid == 0x1C53BB6B:
+            return None
+        if eid == 0x1F43B675:
+            if region_at is None or start != region_end:
+                return None
+            break
+        if eid == 0x114D9B74:
+            if end > len(blob):
+                return _NEED_MORE
+            parsed = _parse_seek_body(blob, data, end)
+            if parsed is None:
+                return None
+            if any(seek_id == 0x1C53BB6B for seek_id, _pos in parsed):
+                return None
+            chains.extend(rel for seek_id, rel in parsed if seek_id == 0x114D9B74)
+            if region_at is None:
+                region_at = start
+                region_end = end
+                entries = parsed
+            else:
+                break
+            pos = end
+            continue
+        if region_at is not None and eid == 0xEC and start == region_end:
+            if end - region_at > 8192:
+                break
+            if end > len(blob):
+                return _NEED_MORE
+            region_end = end
+            pos = end
+            continue
+        if region_at is not None:
+            if start != region_end:
+                return None
+            break
+        if end > len(blob):
+            return _NEED_MORE
+        pos = end
+    else:
+        if region_at is None or segment_end > len(blob):
+            return None
+    if region_at is None or region_end is None or not entries or not chains:
+        return None
+    if region_end > len(blob):
+        return _NEED_MORE
+    return region_at, region_end, entries, chains, segment_data
+
+
+def _doctype(blob: bytearray, start: int, end: int) -> str | None:
+    pos = start
+    while pos + 2 <= end:
+        element = _element_at(blob, pos)
+        if element is None or element[4] or element[3] > end:
+            return None
+        if element[0] == 0x4282:
+            return bytes(blob[element[2]:element[3]]).decode("ascii", "replace").strip("\x00").lower()
+        pos = element[3]
+    return None
+
+
+def _resolve_cues_offset(handle, file_size: int, segment_data: int, seeds: list[int]) -> int | None:
+    seen: set[int] = set()
+    pending = list(seeds)
+    while pending and len(seen) < 8:
+        rel = pending.pop(0)
+        if rel in seen or rel < 0:
+            continue
+        seen.add(rel)
+        absolute = segment_data + rel
+        found = _read_master_body(handle, absolute, file_size)
+        if found is None:
+            if _is_cues_element(handle, absolute, file_size):
+                return rel
+            continue
+        eid, payload = found
+        if eid == 0x1C53BB6B:
+            return rel
+        if eid != 0x114D9B74:
+            continue
+        parsed = _parse_seek_body(payload, 0, len(payload))
+        if parsed is None:
+            continue
+        for seek_id, pos in parsed:
+            if seek_id == 0x1C53BB6B:
+                return pos
+            if seek_id == 0x114D9B74 and pos not in seen:
+                pending.append(pos)
+    return None
+
+
+def _is_cues_element(handle, absolute: int, file_size: int) -> bool:
+    if absolute < 0 or absolute + 5 >= file_size:
+        return False
+    handle.seek(absolute)
+    element = _element_at(handle.read(12), 0)
+    if element is None:
+        return False
+    eid, start, data, end, unknown = element
+    if eid != 0x1C53BB6B or start != 0 or unknown or end <= data:
+        return False
+    return absolute + end <= file_size and end - data <= 64 * 1024 * 1024
+
+
+def _read_master_body(handle, absolute: int, file_size: int) -> tuple[int, bytes] | None:
+    if absolute < 0 or absolute + 2 >= file_size:
+        return None
+    handle.seek(absolute)
+    header = handle.read(12)
+    element = _element_at(header, 0)
+    if element is None:
+        return None
+    eid, start, data, end, unknown = element
+    if start != 0 or unknown or end > 1_000_000 or absolute + end > file_size or end < data:
+        return None
+    if len(header) >= end:
+        raw = header[:end]
+    else:
+        handle.seek(absolute)
+        raw = handle.read(end)
+    if len(raw) != end:
+        return None
+    return eid, raw[data:end]
+
+
+def _entries_with_cues(entries: list[tuple[int, int]], cues_rel: int) -> list[tuple[int, int]]:
+    kept = [(eid, pos) for eid, pos in entries if eid != 0x114D9B74]
+    if any(eid == 0x1C53BB6B for eid, _pos in kept):
+        return kept
+    return kept + [(0x1C53BB6B, cues_rel)]
+
+
+def _patch_checks_out(blob: bytearray, region_at: int, region_end: int, patched: bytes, cues_rel: int) -> bool:
+    if len(patched) != region_end - region_at or region_at < 0 or region_end > len(blob):
+        return False
+    merged = bytearray(blob[:region_end])
+    merged[region_at:region_end] = patched
+    element = _element_at(merged, region_at)
+    if element is None or element[0] != 0x114D9B74 or element[1] != region_at or element[4]:
+        return False
+    if element[3] > region_end:
+        return False
+    parsed = _parse_seek_body(merged, element[2], element[3])
+    if not parsed or not any(eid == 0x1C53BB6B and pos == cues_rel for eid, pos in parsed):
+        return False
+    pos = element[3]
+    while pos < region_end:
+        void = _element_at(merged, pos)
+        if void is None or void[0] != 0xEC or void[4] or void[3] > region_end:
+            return False
+        pos = void[3]
+    return pos == region_end
+
+
+def _fit_seek_head(entries: list[tuple[int, int]], region: int) -> bytes | None:
+    if not entries or region < 8:
+        return None
+    for extra in range(4):
+        try:
+            parts = [
+                _encode_seek(eid, pos, extra if index == len(entries) - 1 else 0)
+                for index, (eid, pos) in enumerate(entries)
+            ]
+            head = _encode_element(0x114D9B74, b"".join(parts))
+        except ValueError:
+            return None
+        if len(head) > region:
+            return None
+        void = _encode_void(region - len(head))
+        if void is not None and len(head) + len(void) == region:
+            return head + void
+    return None
+
+
+def _encode_seek(eid: int, position: int, extra_zeros: int) -> bytes:
+    body = _encode_element(0x53AB, _encode_id(eid)) + _encode_element(
+        0x53AC, _encode_uint(position, extra_zeros)
+    )
+    return _encode_element(0x4DBB, body)
+
+
+def _encode_element(eid: int, payload: bytes) -> bytes:
+    return _encode_id(eid) + _encode_vint(len(payload)) + payload
+
+
+def _encode_id(eid: int) -> bytes:
+    width = 1
+    while eid >= (1 << (8 * width)):
+        width += 1
+        if width > 4:
+            raise ValueError(eid)
+    return eid.to_bytes(width, "big")
+
+
+def _encode_uint(value: int, extra_zeros: int = 0) -> bytes:
+    if value < 0:
+        raise ValueError(value)
+    width = max(1, (value.bit_length() + 7) // 8) + extra_zeros
+    if width > 8:
+        raise ValueError(value)
+    return value.to_bytes(width, "big")
+
+
+def _encode_vint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError(value)
+    for width in range(1, 9):
+        if value < (1 << (7 * width)) - 1:
+            return (value | (1 << (7 * width))).to_bytes(width, "big")
+    raise ValueError(value)
+
+
+def _encode_void(total: int) -> bytes | None:
+    if total == 0:
+        return b""
+    for width in range(1, 9):
+        payload = total - 1 - width
+        if payload < 0:
+            continue
+        try:
+            vint = _encode_vint(payload)
+        except ValueError:
+            continue
+        if len(vint) == width:
+            return bytes((0xEC,)) + vint + bytes(payload)
+    return None
+
+
+def _parse_seek_body(buf, start: int, end: int) -> list[tuple[int, int]] | None:
+    entries: list[tuple[int, int]] = []
+    pos = start
+    while pos + 2 <= end:
+        element = _element_at(buf, pos)
+        if element is None or element[4] or element[3] > end:
+            return None
+        if element[0] == 0x4DBB:
+            one = _parse_one_seek(buf, element[2], element[3])
+            if one is None:
+                return None
+            entries.append(one)
+        pos = element[3]
+    if pos != end:
+        return None
+    return entries
+
+
+def _parse_one_seek(buf, start: int, end: int) -> tuple[int, int] | None:
+    seek_id = None
+    seek_pos = None
+    pos = start
+    while pos + 2 <= end:
+        element = _element_at(buf, pos)
+        if element is None or element[4] or element[3] > end:
+            return None
+        if element[0] == 0x53AB:
+            raw = bytes(buf[element[2]:element[3]])
+            if not 1 <= len(raw) <= 4:
+                return None
+            seek_id = int.from_bytes(raw, "big")
+        elif element[0] == 0x53AC:
+            raw = bytes(buf[element[2]:element[3]])
+            if not 1 <= len(raw) <= 8:
+                return None
+            seek_pos = int.from_bytes(raw, "big")
+        pos = element[3]
+    if seek_id is None or seek_pos is None or pos != end:
+        return None
+    return seek_id, seek_pos
+
+
+def _element_at(buf, pos: int):
+    if pos < 0 or pos >= len(buf):
+        return None
+    ident = _read_id(buf, pos)
+    if ident is None:
+        return None
+    eid, id_len = ident
+    size = _read_vint(buf, pos + id_len)
+    if size is None:
+        return None
+    value, size_len, unknown = size
+    data = pos + id_len + size_len
+    end = data if unknown else data + value
+    return eid, pos, data, end, unknown
+
+
+def _read_id(buf, pos: int):
+    if pos >= len(buf):
+        return None
+    first = buf[pos]
+    if first == 0:
+        return None
+    width = 1
+    mask = 0x80
+    while first & mask == 0:
+        width += 1
+        mask >>= 1
+        if width > 4:
+            return None
+    if pos + width > len(buf):
+        return None
+    value = 0
+    for index in range(width):
+        value = (value << 8) | buf[pos + index]
+    return value, width
+
+
+def _read_vint(buf, pos: int):
+    if pos >= len(buf):
+        return None
+    first = buf[pos]
+    if first == 0:
+        return None
+    width = 1
+    mask = 0x80
+    while first & mask == 0:
+        width += 1
+        mask >>= 1
+        if width > 8:
+            return None
+    if pos + width > len(buf):
+        return None
+    value = buf[pos] & ((1 << (8 - width)) - 1)
+    for index in range(1, width):
+        value = (value << 8) | buf[pos + index]
+    unknown = value == (1 << (7 * width)) - 1
+    return value, width, unknown
+
+
+def _stream_range(handle, out, start: int, length: int, patch: tuple[int, bytes] | None) -> None:
+    handle.seek(start)
+    left = length
+    pos = start
+    patch_at = -1
+    patch_end = -1
+    patch_bytes = b""
+    if patch:
+        patch_at, patch_bytes = patch
+        patch_end = patch_at + len(patch_bytes)
+    while left > 0:
+        chunk = handle.read(min(256 * 1024, left))
+        if not chunk:
+            break
+        if patch_at >= 0 and pos < patch_end and pos + len(chunk) > patch_at:
+            buf = bytearray(chunk)
+            lo = max(pos, patch_at)
+            hi = min(pos + len(chunk), patch_end)
+            buf[lo - pos:hi - pos] = patch_bytes[lo - patch_at:hi - patch_at]
+            chunk = bytes(buf)
+        out.write(chunk)
+        left -= len(chunk)
+        pos += len(chunk)
 
 
 def parse_byte_range(header: str, size: int) -> tuple[int, int] | None:
@@ -749,21 +2195,58 @@ def parse_byte_range(header: str, size: int) -> tuple[int, int] | None:
 class MediaLibrary:
     """Файлы, которые ТВ может смотреть по сети, без копирования."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_change=None) -> None:
         self.lock = threading.Lock()
         self.folder: Path | None = None
         self.items: dict[str, Path] = {}
         self.extra: dict[str, Path] = {}
+        self.on_change = on_change
+        self.serving = 0
+        self.last_serve = 0.0
+        self._next_busy_scan = 0.0
+        self._stop = threading.Event()
+        threading.Thread(target=self._watch, name="screencast-lib", daemon=True).start()
 
     def set_folder(self, folder: Path | None) -> int:
-        found: dict[str, Path] = {}
-        if folder and folder.is_dir():
-            for path in scan_playable(folder):
-                found[media_key(path)] = path
+        found = self._scan(folder)
         with self.lock:
             self.folder = folder
             self.items = found
             return len(found)
+
+    def _scan(self, folder: Path | None) -> dict[str, Path]:
+        found: dict[str, Path] = {}
+        if folder and folder.is_dir():
+            for path in scan_playable(folder):
+                found[media_key(path)] = path
+        return found
+
+    def _watch(self) -> None:
+        while not self._stop.wait(4.0):
+            with self.lock:
+                folder = self.folder
+                busy = self.serving > 0 or time.time() - self.last_serve < 20.0
+                wait_busy = self._next_busy_scan
+            if folder is None:
+                continue
+            # Пока фильм открыт, полный обход реже, но новый файл всё равно появляется.
+            if busy and time.time() < wait_busy:
+                continue
+            found = self._scan(folder)
+            if busy:
+                with self.lock:
+                    self._next_busy_scan = time.time() + 12.0
+            with self.lock:
+                if self.folder != folder:
+                    continue
+                changed = found != self.items
+                self.items = found
+                count = len(found)
+            if changed and self.on_change:
+                try:
+                    self.on_change(count)
+                except Exception:
+                    pass
 
     def rescan(self) -> int:
         return self.set_folder(self.folder)
@@ -779,25 +2262,534 @@ class MediaLibrary:
         with self.lock:
             return self.items.get(key) or self.extra.get(key)
 
+    def begin_serve(self) -> None:
+        with self.lock:
+            self.serving += 1
+
+    def end_serve(self) -> None:
+        with self.lock:
+            self.serving = max(0, self.serving - 1)
+            self.last_serve = time.time()
+
     def listing(self) -> list[dict]:
         with self.lock:
             merged = dict(self.items)
             for key, path in self.extra.items():
                 merged.setdefault(key, path)
+        root = self.folder
         result = []
         for key, path in merged.items():
             try:
                 size = path.stat().st_size
             except OSError:
                 continue
+            folder = str(path.parent)
+            if root is not None:
+                try:
+                    folder = str(path.parent.relative_to(root)).replace("\\", "/")
+                    if folder == ".":
+                        folder = ""
+                except ValueError:
+                    pass
             result.append({
                 "id": key + path.suffix.lower(),
                 "name": path.name,
                 "size": size,
                 "kind": media_kind(path) or "other",
+                "dir": folder,
             })
-        result.sort(key=lambda item: item["name"].lower())
+        result.sort(key=lambda item: (item["dir"].lower(), item["name"].lower()))
         return result
+
+
+SOFT_VIDEO_EXTS = {".avi", ".divx", ".xvid", ".wmv", ".asf", ".flv"}
+# Эти кодеки телевизор играет своим аппаратным декодером. Остальное — Xvid и похожие.
+HARD_VIDEO_CODECS = {"h264", "avc", "hevc", "h265", "av1", "vp9", "vp8", "mpeg2video", "mjpeg"}
+
+
+def video_codec(ffmpeg: Path, path: Path) -> str:
+    probe = ffmpeg.with_name("ffprobe.exe")
+    tool = probe if probe.is_file() else ffmpeg
+    if tool == probe:
+        cmd = [
+            str(probe), "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(path),
+        ]
+    else:
+        cmd = [str(ffmpeg), "-hide_banner", "-i", str(path)]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=20,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if tool == probe:
+        return (result.stdout or "").strip().splitlines()[0].strip().lower() if result.stdout else ""
+    for line in (result.stderr or "").splitlines():
+        if "Video:" in line:
+            part = line.split("Video:", 1)[1].strip()
+            return part.split()[0].strip().lower().rstrip(",")
+    return ""
+
+
+def media_duration(ffmpeg: Path, path: Path) -> float:
+    probe = ffmpeg.with_name("ffprobe.exe")
+    if not probe.is_file():
+        return 0.0
+    try:
+        result = subprocess.run(
+            [
+                str(probe), "-v", "error", "-show_entries", "format=duration",
+                "-of", "csv=p=0", str(path),
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=20,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return max(0.0, float((result.stdout or "").strip() or 0))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return 0.0
+
+
+class TranscodeHub:
+    """Xvid и прочий MPEG-4 Part 2 отдаём как H.264 HLS. H.264/H.265 не трогаем."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.codecs: dict[tuple, str] = {}
+        self.jobs: dict[str, HlsJob] = {}
+
+    def codec_of(self, path: Path, ffmpeg: Path) -> str:
+        try:
+            stat = path.stat()
+        except OSError:
+            return ""
+        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        with self.lock:
+            cached = self.codecs.get(key)
+        if cached is not None:
+            return cached
+        name = video_codec(ffmpeg, path)
+        with self.lock:
+            self.codecs[key] = name
+        return name
+
+    def needs_fix(self, path: Path, ffmpeg: Path | None) -> bool:
+        if ffmpeg is None or not ffmpeg.is_file():
+            return False
+        if path.suffix.lower() not in SOFT_VIDEO_EXTS:
+            return False
+        codec = self.codec_of(path, ffmpeg)
+        if not codec:
+            return False
+        return codec not in HARD_VIDEO_CODECS
+
+    def ready(self, path: Path) -> bool:
+        folder = self._folder(path)
+        playlist = folder / "index.m3u8"
+        if not playlist.is_file():
+            return False
+        try:
+            return "EXT-X-ENDLIST" in playlist.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+
+    def job_for(self, path: Path, ffmpeg: Path, notify, library=None) -> "HlsJob":
+        folder = self._folder(path)
+        with self.lock:
+            job = self.jobs.get(str(folder))
+            if job is None:
+                job = HlsJob(path, folder, ffmpeg, notify, library)
+                self.jobs[str(folder)] = job
+        job.ensure()
+        return job
+
+    def stop_all(self) -> None:
+        with self.lock:
+            jobs = list(self.jobs.values())
+        for job in jobs:
+            job.stop()
+
+    def _folder(self, path: Path) -> Path:
+        try:
+            stat = path.stat()
+            token = f"{media_key(path)}-{stat.st_size}-{int(stat.st_mtime)}"
+        except OSError:
+            token = media_key(path)
+        return APP_DIR / "transcode" / token
+
+
+class HlsJob:
+    def __init__(self, source: Path, folder: Path, ffmpeg: Path, notify, library=None) -> None:
+        self.source = source
+        self.folder = folder
+        self.ffmpeg = ffmpeg
+        self.notify = notify
+        self.library = library
+        self.ready = threading.Event()
+        self.done = False
+        self.error = ""
+        self.duration = 0.0
+        self.proc: subprocess.Popen | None = None
+        self._start_lock = threading.Lock()
+        self._started = False
+        self._stopped = False
+
+    def ensure(self) -> None:
+        with self._start_lock:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._run, name="screencast-hls", daemon=True).start()
+
+    def wait_playlist(self, timeout: float = 25.0) -> bool:
+        playlist = self.folder / "index.m3u8"
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if playlist.is_file() and playlist.stat().st_size > 0:
+                return True
+            if self.ready.is_set() and self.error:
+                return False
+            time.sleep(0.1)
+        return playlist.is_file()
+
+    def wait_segment(self, name: str, timeout: float = 20.0) -> Path | None:
+        target = self.folder / name
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if target.is_file() and target.stat().st_size > 0:
+                return target
+            proc = self.proc
+            if self.done or (proc is not None and proc.poll() is not None and not target.is_file()):
+                return target if target.is_file() else None
+            time.sleep(0.1)
+        return target if target.is_file() else None
+
+    def encoded_seconds(self) -> float:
+        try:
+            text = (self.folder / "index.m3u8").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return 0.0
+        total = 0.0
+        for line in text.splitlines():
+            if not line.startswith("#EXTINF:"):
+                continue
+            try:
+                total += float(line.split(":", 1)[1].split(",", 1)[0])
+            except ValueError:
+                pass
+        return total
+
+    def percent(self) -> int:
+        if self.done:
+            return 100
+        encoded = self.encoded_seconds()
+        try:
+            text = (self.folder / "index.m3u8").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if "EXT-X-ENDLIST" in text:
+            return 100
+        if self.duration <= 1 or encoded <= 0:
+            return 0
+        return min(99, int(encoded * 100 / self.duration))
+
+    def stop(self) -> None:
+        self._stopped = True
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def _run(self) -> None:
+        if self.library is not None:
+            self.library.begin_serve()
+        try:
+            self._encode()
+        finally:
+            if self.library is not None:
+                self.library.end_serve()
+
+    def _encode(self) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.duration = media_duration(self.ffmpeg, self.source)
+        playlist = self.folder / "index.m3u8"
+        if playlist.is_file() and "EXT-X-ENDLIST" in playlist.read_text(encoding="utf-8", errors="replace"):
+            self.done = True
+            self.ready.set()
+            return
+        if self.notify:
+            self.notify(f"Перекодирую в H.264: {self.source.name}")
+        for encoder, audio in (("h264_mf", "copy"), ("h264_mf", "aac"), ("libx264", "aac")):
+            if self._stopped:
+                return
+            self._clear_partial()
+            if self._attempt(encoder, audio):
+                self.ready.set()
+                if self.done and self.notify:
+                    self.notify(f"H.264 готов: {self.source.name}")
+                return
+        self.error = "перекодирование не удалось"
+        self.ready.set()
+        if self.notify and not self._stopped:
+            self.notify(f"Не удалось перекодировать {self.source.name}")
+
+    def _clear_partial(self) -> None:
+        if not self.folder.exists():
+            return
+        for item in self.folder.glob("*"):
+            try:
+                item.unlink()
+            except OSError:
+                pass
+
+    def _attempt(self, encoder: str, audio: str) -> bool:
+        playlist = self.folder / "index.m3u8"
+        cmd = [
+            str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", str(self.source),
+            "-map", "0:v:0",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "-c:v", encoder,
+        ]
+        if encoder == "libx264":
+            cmd += ["-preset", "veryfast", "-crf", "23"]
+        else:
+            cmd += ["-b:v", "2000k"]
+        if audio == "copy":
+            cmd += ["-map", "0:a", "-c:a", "copy"]
+        else:
+            cmd += ["-map", "0:a:0", "-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "192k"]
+        cmd += [
+            "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event",
+            "-hls_flags", "independent_segments",
+            "-hls_segment_filename", str(self.folder / "seg%05d.ts"),
+            str(playlist),
+        ]
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError:
+            return False
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if playlist.is_file() and playlist.stat().st_size > 0:
+                self.ready.set()
+                self.proc.wait()
+                try:
+                    text = playlist.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                self.done = self.proc.returncode == 0 and "EXT-X-ENDLIST" in text
+                return True
+            if self.proc.poll() is not None:
+                return False
+            time.sleep(0.1)
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            if proc is not None:
+                proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return False
+
+
+# Сырой AC3/DTS телевизор в плеере не декодирует, хотя тот же AC3 внутри MKV играет.
+VOICE_EXTS = {".ac3", ".eac3", ".dts", ".mka", ".wma", ".opus"}
+
+
+class VoiceHub:
+    """Внешнюю озвучку один раз перегоняем в стерео AAC и кладём в кэш."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.jobs: dict[str, VoiceJob] = {}
+
+    def needs_fix(self, path: Path) -> bool:
+        return path.suffix.lower() in VOICE_EXTS
+
+    def ready(self, path: Path) -> bool:
+        return self._done_mark(path).is_file()
+
+    def job_for(self, path: Path, ffmpeg: Path, notify, library=None) -> "VoiceJob":
+        folder = self._folder(path)
+        with self.lock:
+            job = self.jobs.get(str(folder))
+            if job is None or (job.done and job.error):
+                job = VoiceJob(path, folder, ffmpeg, notify, library)
+                self.jobs[str(folder)] = job
+        job.ensure()
+        return job
+
+    def stop_all(self) -> None:
+        with self.lock:
+            jobs = list(self.jobs.values())
+        for job in jobs:
+            job.stop()
+
+    def _folder(self, path: Path) -> Path:
+        try:
+            stat = path.stat()
+            token = f"{media_key(path)}-{stat.st_size}-{int(stat.st_mtime)}"
+        except OSError:
+            token = media_key(path)
+        return APP_DIR / "transcode" / f"voice-{token}"
+
+    def _done_mark(self, path: Path) -> Path:
+        return self._folder(path) / "done"
+
+
+class VoiceJob:
+    def __init__(self, source: Path, folder: Path, ffmpeg: Path, notify, library=None) -> None:
+        self.source = source
+        self.folder = folder
+        self.ffmpeg = ffmpeg
+        self.notify = notify
+        self.library = library
+        self.outfile = folder / "audio.m4a"
+        self.ready = threading.Event()
+        self.done = False
+        self.error = ""
+        self.duration = 0.0
+        self.encoded = 0.0
+        self.proc: subprocess.Popen | None = None
+        self._start_lock = threading.Lock()
+        self._started = False
+        self._stopped = False
+
+    def ensure(self) -> None:
+        with self._start_lock:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._run, name="screencast-voice", daemon=True).start()
+
+    def percent(self) -> int:
+        if self.done and not self.error:
+            return 100
+        if self.duration <= 1 or self.encoded <= 0:
+            return 0
+        return min(99, int(self.encoded * 100 / self.duration))
+
+    def stop(self) -> None:
+        self._stopped = True
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def _run(self) -> None:
+        if self.library is not None:
+            self.library.begin_serve()
+        try:
+            self._encode()
+        finally:
+            if self.library is not None:
+                self.library.end_serve()
+
+    def _encode(self) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        marker = self.folder / "done"
+        if marker.is_file() and self.outfile.is_file() and self.outfile.stat().st_size > 0:
+            self.done = True
+            self.ready.set()
+            return
+        for stale in (self.outfile, marker):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        self.duration = media_duration(self.ffmpeg, self.source)
+        if self.notify:
+            self.notify(f"Готовлю озвучку: {self.source.name}")
+        cmd = [
+            str(self.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", str(self.source),
+            "-vn", "-c:a", "aac", "-aac_coder", "fast",
+            "-ac", "2", "-ar", "48000", "-b:a", "160k",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1", "-nostats",
+            str(self.outfile),
+        ]
+        log_path = self.folder / "ffmpeg.log"
+        try:
+            log_file = log_path.open("w", encoding="utf-8", errors="replace")
+        except OSError:
+            log_file = subprocess.DEVNULL
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=log_file,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError:
+            self.error = "перекодирование не удалось"
+            self.done = True
+            self.ready.set()
+            if log_file is not subprocess.DEVNULL:
+                log_file.close()
+            return
+        stdout = self.proc.stdout
+        if stdout is not None:
+            for raw in stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("out_time_us="):
+                    try:
+                        self.encoded = int(line.split("=", 1)[1]) / 1_000_000
+                    except ValueError:
+                        pass
+                if self._stopped:
+                    break
+        code = self.proc.wait()
+        if log_file is not subprocess.DEVNULL:
+            log_file.close()
+        if self._stopped:
+            self.ready.set()
+            return
+        if code == 0 and self.outfile.is_file() and self.outfile.stat().st_size > 0:
+            try:
+                marker.write_text("ok", encoding="utf-8")
+            except OSError:
+                pass
+            self.done = True
+            if self.notify:
+                self.notify(f"Озвучка готова: {self.source.name}")
+        else:
+            self.error = "перекодирование не удалось"
+            self.done = True
+            try:
+                self.outfile.unlink()
+            except OSError:
+                pass
+            if self.notify:
+                self.notify(f"Не удалось подготовить озвучку {self.source.name}")
+        self.ready.set()
 
 
 def media_port_taken() -> bool:
@@ -813,6 +2805,7 @@ class MediaHttpServer(ThreadingHTTPServer):
     daemon_threads = True
     library: MediaLibrary
     pc_name: str
+    notify = None  # (text) -> None
 
     def handle_error(self, request, client_address) -> None:
         error = sys.exc_info()[1]
@@ -836,16 +2829,80 @@ class MediaRequestHandler(BaseHTTPRequestHandler):
         self.handle_request(head_only=False)
 
     def handle_request(self, head_only: bool) -> None:
-        path = urllib.parse.urlparse(self.path).path
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
         server: MediaHttpServer = self.server  # type: ignore[assignment]
         if path in ("/", "/ping"):
             self.send_json({"name": server.pc_name, "ok": True}, head_only)
         elif path == "/list":
             self.send_json({"name": server.pc_name, "files": server.library.listing()}, head_only)
+        elif path.startswith("/playinfo/"):
+            self.send_playinfo(path[len("/playinfo/"):], head_only)
+        elif path.startswith("/voiceinfo/"):
+            self.send_voiceinfo(path[len("/voiceinfo/"):], head_only)
+        elif path.startswith("/voice/"):
+            self.send_voice(path[len("/voice/"):], head_only)
+        elif path.startswith("/play/"):
+            self.send_hls(path[len("/play/"):], head_only)
         elif path.startswith("/file/"):
             self.send_media(path[len("/file/"):], head_only)
+        elif path.startswith("/rt/"):
+            self.handle_rt(path, urllib.parse.parse_qs(parsed.query), head_only)
         else:
             self.send_error(404)
+
+    def handle_rt(self, path: str, params: dict, head_only: bool) -> None:
+        server: MediaHttpServer = self.server  # type: ignore[assignment]
+
+        def one(name: str) -> str:
+            return (params.get(name) or [""])[0].strip()
+
+        def tell(text: str) -> None:
+            if callable(server.notify):
+                server.notify(text)
+
+        try:
+            if path == "/rt/grab":
+                url = one("url")
+                if not RT_DL_PATTERN.match(url):
+                    self.send_json({"ok": False, "error": "непохоже на ссылку dl.php"}, head_only)
+                    return
+                raw = fetch_torrent_bytes(url, one("cookie"), one("ua"))
+                title = one("title") or ("rutracker-" + url.rsplit("=", 1)[-1])
+                saved = save_torrent_file(title, raw)
+                opened = open_in_torrent_client(str(saved))
+                tell(
+                    f"RuTracker: {saved.name} — "
+                    + ("отдал торрент-клиенту" if opened else f"клиента нет, файл: {saved}")
+                )
+                if opened:
+                    self.send_json({"ok": True}, head_only)
+                else:
+                    self.send_json(
+                        {"ok": False, "error": "на компьютере нет торрент-клиента"}, head_only
+                    )
+            elif path == "/rt/magnet":
+                uri = one("uri")
+                if not uri.startswith("magnet:?"):
+                    self.send_json({"ok": False, "error": "это не magnet-ссылка"}, head_only)
+                    return
+                opened = open_in_torrent_client(uri)
+                tell(
+                    "RuTracker: magnet-ссылка "
+                    + ("отдана торрент-клиенту" if opened else "не открылась: нет клиента")
+                )
+                if opened:
+                    self.send_json({"ok": True}, head_only)
+                else:
+                    self.send_json(
+                        {"ok": False, "error": "на компьютере нет торрент-клиента"}, head_only
+                    )
+            else:
+                self.send_error(404)
+        except RuTrackerError as error:
+            self.send_json({"ok": False, "error": str(error)}, head_only)
+        except Exception as error:
+            self.send_json({"ok": False, "error": f"{type(error).__name__}: {error}"}, head_only)
 
     def send_json(self, payload: dict, head_only: bool) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -855,6 +2912,174 @@ class MediaRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
+
+    def send_playinfo(self, request: str, head_only: bool) -> None:
+        server: MediaHttpServer = self.server  # type: ignore[assignment]
+        target = server.library.resolve(urllib.parse.unquote(request))
+        ffmpeg = find_ffmpeg()
+        hub: TranscodeHub = server.transcodes
+        fix = target is not None and target.is_file() and hub.needs_fix(target, ffmpeg)
+        ready = bool(fix and target is not None and hub.ready(target))
+        progress = 100 if ready or not fix else 0
+        error = ""
+        buffered = 0.0
+        if fix and target is not None and ffmpeg is not None and not ready:
+            job = hub.job_for(target, ffmpeg, server.notify, server.library)
+            ready = hub.ready(target) or job.done
+            progress = 100 if ready else job.percent()
+            error = "" if ready else job.error
+            buffered = job.encoded_seconds()
+        self.send_json(
+            {
+                "fix": fix,
+                "ready": ready,
+                "progress": progress,
+                "buffered": round(buffered, 3),
+                "error": error,
+            },
+            head_only,
+        )
+
+    def send_voiceinfo(self, request: str, head_only: bool) -> None:
+        server: MediaHttpServer = self.server  # type: ignore[assignment]
+        target = server.library.resolve(urllib.parse.unquote(request))
+        ffmpeg = find_ffmpeg()
+        hub: VoiceHub = server.voices
+        if target is None or not target.is_file() or not hub.needs_fix(target):
+            self.send_json({"fix": False, "ready": False, "progress": 0, "error": ""}, head_only)
+            return
+        if ffmpeg is None or not ffmpeg.is_file():
+            self.send_json(
+                {"fix": True, "ready": False, "progress": 0, "error": "нет ffmpeg"},
+                head_only,
+            )
+            return
+        if hub.ready(target):
+            self.send_json({"fix": True, "ready": True, "progress": 100, "error": ""}, head_only)
+            return
+        job = hub.job_for(target, ffmpeg, server.notify, server.library)
+        ready = hub.ready(target)
+        error = "" if ready else job.error
+        self.send_json(
+            {
+                "fix": True,
+                "ready": ready,
+                "progress": 100 if ready else job.percent(),
+                "error": error,
+            },
+            head_only,
+        )
+
+    def send_voice(self, request: str, head_only: bool) -> None:
+        server: MediaHttpServer = self.server  # type: ignore[assignment]
+        rest = urllib.parse.unquote(request).lstrip("/")
+        file_id, _, name = rest.partition("/")
+        target = server.library.resolve(file_id)
+        if target is None or not target.is_file() or name != "audio.m4a":
+            self.send_error(404)
+            return
+        if not server.voices.ready(target):
+            self.send_error(404)
+            return
+        self._send_path(server.voices._folder(target) / "audio.m4a", "audio/mp4", head_only, server)
+
+    def send_hls(self, request: str, head_only: bool) -> None:
+        server: MediaHttpServer = self.server  # type: ignore[assignment]
+        rest = urllib.parse.unquote(request).lstrip("/")
+        file_id, _, name = rest.partition("/")
+        target = server.library.resolve(file_id)
+        ffmpeg = find_ffmpeg()
+        if target is None or not target.is_file() or ffmpeg is None or not name:
+            self.send_error(404)
+            return
+        if name != "index.m3u8" and not re.fullmatch(r"seg\d+\.ts", name):
+            self.send_error(404)
+            return
+        job = server.transcodes.job_for(target, ffmpeg, server.notify, server.library)
+        if name == "index.m3u8":
+            if not job.wait_playlist():
+                self.send_error(503, "transcode")
+                return
+            body = self._read_playlist(job.folder / "index.m3u8")
+            if body is None:
+                self.send_error(503, "transcode")
+                return
+            self._send_bytes(body, "application/vnd.apple.mpegurl", head_only)
+            return
+        segment = job.wait_segment(name)
+        if segment is None:
+            self.send_error(404)
+            return
+        self._send_path(segment, "video/mp2t", head_only, server)
+
+    def _read_playlist(self, playlist: Path) -> bytes | None:
+        raw = b""
+        for _ in range(8):
+            try:
+                raw = playlist.read_bytes()
+                break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            return None
+        lines = []
+        for line in raw.decode("utf-8", "replace").splitlines():
+            text = line.strip()
+            if text and not text.startswith("#"):
+                lines.append(Path(text).name)
+            else:
+                lines.append(line)
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    def _send_bytes(self, body: bytes, content_type: str, head_only: bool) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if not head_only:
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    def _send_path(self, path: Path, content_type: str, head_only: bool, server: MediaHttpServer) -> None:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            self.send_error(404)
+            return
+        start, end = 0, max(size - 1, 0)
+        status = 200
+        if self.headers.get("Range"):
+            span = parse_byte_range(self.headers.get("Range", ""), size)
+            if span is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end = span
+            status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if head_only:
+            return
+        server.library.begin_serve()
+        try:
+            patch = matroska_header_patch(path)
+            with path.open("rb") as handle:
+                _stream_range(handle, self.wfile, start, length, patch)
+        except OSError:
+            pass
+        finally:
+            server.library.end_serve()
 
     def send_media(self, request: str, head_only: bool) -> None:
         server: MediaHttpServer = self.server  # type: ignore[assignment]
@@ -883,29 +3108,194 @@ class MediaRequestHandler(BaseHTTPRequestHandler):
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
-        if head_only:
-            return
+        server.library.begin_serve()
         try:
-            with target.open("rb") as handle:
-                handle.seek(start)
-                left = length
-                while left > 0:
-                    chunk = handle.read(min(256 * 1024, left))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    left -= len(chunk)
+            if head_only:
+                return
+            STAY_AWAKE.hold()
+            try:
+                patch = matroska_header_patch(target)
+                with target.open("rb") as handle:
+                    _stream_range(handle, self.wfile, start, length, patch)
+            except OSError:
+                pass  # плеер часто обрывает соединение при перемотке
+            finally:
+                STAY_AWAKE.release()
+        finally:
+            server.library.end_serve()
+
+
+RT_DL_PATTERN = re.compile(r"^https://rutracker\.(org|net)/forum/dl\.php\?t=\d+$")
+PROXY_PORT = 4794
+
+
+class TvProxy:
+    """Прокси для браузера на ТВ: сайты открываются через интернет (и VPN) компьютера.
+
+    Понимает CONNECT для https и простую пересылку для http. Пускает только
+    устройства из домашней сети, наружу ходит лишь на порты 80 и 443.
+    """
+
+    def __init__(self, notify=None) -> None:
+        self._server: socket.socket | None = None
+        self._notify = notify
+
+    def start(self) -> int | None:
+        if self._server is not None:
+            return PROXY_PORT
+        try:
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(("", PROXY_PORT))
+            server.listen(40)
         except OSError:
-            pass  # плеер часто обрывает соединение при перемотке
+            return None
+        self._server = server
+        threading.Thread(target=self._accept_loop, name="tv-proxy", daemon=True).start()
+        return PROXY_PORT
+
+    def stop(self) -> None:
+        server, self._server = self._server, None
+        if server is not None:
+            try:
+                server.close()
+            except OSError:
+                pass
+
+    def _accept_loop(self) -> None:
+        while True:
+            server = self._server
+            if server is None:
+                return
+            try:
+                client, addr = server.accept()
+            except OSError:
+                return
+            peer = addr[0]
+            if not (peer.startswith("127.") or is_home_lan_ip(peer)):
+                client.close()
+                continue
+            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+
+    def _serve(self, client: socket.socket) -> None:
+        try:
+            client.settimeout(20)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = client.recv(8192)
+                if not chunk or len(head) > 65536:
+                    client.close()
+                    return
+                head += chunk
+            first = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+            parts = first.split(" ")
+            if len(parts) < 3:
+                client.close()
+                return
+            method, target = parts[0].upper(), parts[1]
+            if method == "CONNECT":
+                host, _, port_text = target.partition(":")
+                port = int(port_text or "443")
+                if port not in (80, 443):
+                    client.close()
+                    return
+                remote = socket.create_connection((host, port), timeout=20)
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            else:
+                url = urllib.parse.urlparse(target)
+                if not url.hostname or (url.port or 80) not in (80, 443):
+                    client.close()
+                    return
+                remote = socket.create_connection((url.hostname, url.port or 80), timeout=20)
+                remote.sendall(head)
+            self._pipe(client, remote)
+        except Exception:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+    def _pipe(self, left: socket.socket, right: socket.socket) -> None:
+        def one_way(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                src.settimeout(300)
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except Exception:
+                pass
+            finally:
+                for sock in (src, dst):
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+        threading.Thread(target=one_way, args=(left, right), daemon=True).start()
+        one_way(right, left)
+
+
+class RuTrackerError(Exception):
+    pass
+
+
+def save_torrent_file(name_hint: str, raw: bytes) -> Path:
+    folder = APP_DIR / "torrents"
+    folder.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^0-9A-Za-zА-Яа-яё._ -]", "_", name_hint).strip() or "rutracker"
+    path = folder / f"{safe}.torrent"
+    path.write_bytes(raw)
+    return path
+
+
+def open_in_torrent_client(target: str) -> bool:
+    """Отдаёт .torrent или magnet-ссылку клиенту по умолчанию (qBittorrent и т.п.)."""
+    try:
+        os.startfile(target)
+        return True
+    except OSError:
+        return False
+
+
+def fetch_torrent_bytes(url: str, cookie: str, agent: str) -> bytes:
+    """Качает dl.php тем же «лицом», что и браузер на ТВ: его куки и User-Agent."""
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": agent or "Mozilla/5.0",
+            "Cookie": cookie,
+            "Referer": url.split("/forum/")[0] + "/forum/index.php",
+        },
+    )
+    try:
+        try:
+            reply = urllib.request.urlopen(request, timeout=25)
+        except urllib.error.URLError as error:
+            if "CERTIFICATE_VERIFY_FAILED" not in str(error):
+                raise
+            # VPN или прокси подменяет сертификат — иначе до трекера не добраться.
+            reply = urllib.request.urlopen(
+                request, timeout=25, context=ssl._create_unverified_context()
+            )
+        with reply:
+            raw = reply.read()
+    except Exception as error:
+        raise RuTrackerError(f"не удалось скачать: {error}") from error
+    if not raw.startswith(b"d") or b"announce" not in raw[:600]:
+        raise RuTrackerError("трекер не отдал торрент (сессия истекла — войдите на ТВ заново)")
+    return raw
 
 
 class MediaService:
     """HTTP-раздача файлов плюс объявление компьютера в сети."""
 
-    def __init__(self, library: MediaLibrary, pc_name: str, targets) -> None:
+    def __init__(self, library: MediaLibrary, pc_name: str, targets, notify=None) -> None:
         self.library = library
         self.pc_name = pc_name
         self.targets = targets
+        self.notify = notify
         self.httpd: MediaHttpServer | None = None
         self.stop_event = threading.Event()
 
@@ -924,6 +3314,9 @@ class MediaService:
             return None
         httpd.library = self.library
         httpd.pc_name = self.pc_name
+        httpd.notify = self.notify
+        httpd.transcodes = TranscodeHub()
+        httpd.voices = VoiceHub()
         self.httpd = httpd
         self.stop_event.clear()
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -934,6 +3327,12 @@ class MediaService:
         self.stop_event.set()
         httpd, self.httpd = self.httpd, None
         if httpd is not None:
+            hub = getattr(httpd, "transcodes", None)
+            if hub is not None:
+                hub.stop_all()
+            voices = getattr(httpd, "voices", None)
+            if voices is not None:
+                voices.stop_all()
             threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     def _announce_loop(self) -> None:
@@ -943,12 +3342,25 @@ class MediaService:
         except OSError:
             pass
         while not self.stop_event.is_set():
-            hosts = list(self.targets() or [])
-            for host in hosts:
-                self._send(sock, host, local_ip_for(host))
-            self._send(sock, "255.255.255.255", local_ip_for("8.8.8.8"))
-            self.stop_event.wait(2.0)
+            self._announce_once(sock)
+            self.stop_event.wait(60.0)
         sock.close()
+
+    def announce_now(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        except OSError:
+            pass
+        try:
+            self._announce_once(sock)
+        finally:
+            sock.close()
+
+    def _announce_once(self, sock: socket.socket) -> None:
+        for host in list(self.targets() or []):
+            self._send(sock, host, local_ip_for(host))
+        self._send(sock, "255.255.255.255", local_ip_for("8.8.8.8"))
 
     def _send(self, sock: socket.socket, host: str, source_ip: str) -> None:
         if not source_ip:
@@ -983,6 +3395,33 @@ def open_on_tv(ip: str, url: str, title: str, pc_ip: str, log, size: int = 0) ->
     if out:
         log(out)
     return result.returncode == 0 and "error" not in out.lower()
+
+
+def start_cast_on_tv(ip: str, log) -> bool:
+    """Открывает приложение и включает приём трансляции экрана."""
+    ready = adb_ready(ip) or ensure_tv_adb(ip, log)
+    if ready is None:
+        return False
+    adb, serial = ready
+    result = adb_run(
+        adb,
+        [
+            "-s", serial, "shell", "am", "start",
+            "-n", TV_ACTIVITY,
+            "-f", "0x24000000",
+            "--ez", "sc_start_cast", "true",
+        ],
+        timeout=20,
+    )
+    out = ((result.stdout or "") + (result.stderr or "")).strip()
+    if out:
+        log(out)
+    for _ in range(24):
+        if tcp_open(ip, STREAM_PORT, 0.35):
+            log("ТВ ждёт трансляцию экрана.")
+            return True
+        time.sleep(0.25)
+    return False
 
 
 def run_ffmpeg_info(ffmpeg: Path, args: list[str]) -> str:
@@ -1202,7 +3641,7 @@ def build_cmd(
 class App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("ScreenCast — трансляция на ТВ")
+        self.root.title(WINDOW_TITLE)
         self.root.geometry("880x920")
         self.root.minsize(720, 560)
         self.root.resizable(True, True)
@@ -1216,17 +3655,40 @@ class App:
         self.tvs: dict[str, dict] = {}
         self.last_ip = ""
         self.share_dir = ""
+        self.stay_awake = False
         self._syncing_list = False
+        self._finding = False
+        self._starting = False
+        self._connecting = False
+        self.linked_ip = ""
+        self._encoders: list[str] | None = None
+        self._seen_online: set[str] = set()
+        self._in_tray = False
+        self._preview_ip = ""
+        self._preview_kick = threading.Event()
+        self._preview_image: tk.PhotoImage | None = None
+        self.tray = TrayIcon(
+            on_open=lambda: self.root.after(0, self.show_from_tray),
+            on_find=lambda: self.root.after(0, self.find_tvs),
+            on_quit=lambda: self.root.after(0, self.quit_app),
+        )
         self.ffmpeg: Path | None = find_ffmpeg()
         self._load_saved_tvs()
-        self.library = MediaLibrary()
-        self.media = MediaService(self.library, socket.gethostname(), self.tv_targets)
+        self.library = MediaLibrary(on_change=lambda count: self.root.after(0, self._on_library_change, count))
+        self.media = MediaService(
+            self.library,
+            socket.gethostname(),
+            self.tv_targets,
+            notify=self.append,
+        )
+        self.tv_proxy = TvProxy(notify=self.append)
 
         bg = "#0d1117"
         fg = "#e6edf3"
         muted = "#8b9cb3"
         accent = "#5b8cff"
         root.configure(bg=bg)
+        self._apply_window_icon()
         style = ttk.Style()
         try:
             style.theme_use("clam")
@@ -1236,6 +3698,8 @@ class App:
         style.configure("TLabel", background=bg, foreground=fg, font=("Segoe UI", 10))
         style.configure("Title.TLabel", background=bg, foreground=fg, font=("Segoe UI Semibold", 16))
         style.configure("Muted.TLabel", background=bg, foreground=muted, font=("Segoe UI", 9))
+        style.configure("Link.TLabel", background=bg, foreground="#3fb950", font=("Segoe UI Semibold", 13))
+        style.configure("LinkOff.TLabel", background=bg, foreground="#d29922", font=("Segoe UI Semibold", 13))
         style.configure("TButton", font=("Segoe UI", 10))
         style.configure("TCheckbutton", background=bg, foreground=fg, font=("Segoe UI", 10))
         style.configure("TCombobox", font=("Segoe UI", 10))
@@ -1267,22 +3731,51 @@ class App:
         inner = ttk.Frame(pad)
         inner.pack(fill=tk.BOTH, expand=True, padx=18, pady=16)
 
-        ttk.Label(inner, text="Трансляция экрана на ТВ", style="Title.TLabel").pack(anchor="w")
+        title_row = tk.Frame(inner, bg=bg)
+        title_row.pack(fill=tk.X)
+        tk.Label(
+            title_row,
+            text="Трансляция экрана на ТВ",
+            bg=bg,
+            fg="#ffffff",
+            font=("Segoe UI Semibold", 16),
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            title_row,
+            text=f"версия {APP_VERSION}",
+            bg=bg,
+            fg="#ffffff",
+            font=("Segoe UI Semibold", 16),
+        ).pack(side=tk.RIGHT)
         ttk.Label(
             inner,
             text="Если на ТВ ещё нет приложения — программа поставит его сама (нужна отладка по сети).",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(4, 14))
 
-        ttk.Label(inner, text="Телевизоры").pack(anchor="w")
+        tv_head = ttk.Frame(inner)
+        tv_head.pack(fill=tk.X)
+        ttk.Label(tv_head, text="Телевизоры").pack(side=tk.LEFT)
+        self.show_offline_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            tv_head,
+            text="Показать не в сети",
+            variable=self.show_offline_var,
+            command=self.refresh_label,
+        ).pack(side=tk.RIGHT)
         ttk.Label(
             inner,
-            text="Адреса запоминаются. Если ТВ сейчас не в сети — подключитесь по сохранённому IP.",
+            text="Сначала «Найти ТВ» — программа ищет его в сети даже без установленного приложения.",
             style="Muted.TLabel",
         ).pack(anchor="w")
+        self.link_var = tk.StringVar(value="Ищу телевизор…")
+        self.link_label = ttk.Label(inner, textvariable=self.link_var, style="LinkOff.TLabel")
+        self.link_label.pack(anchor="w", pady=(6, 2))
+        tv_row = ttk.Frame(inner)
+        tv_row.pack(fill=tk.BOTH, expand=True, pady=(4, 10))
         self.listbox = tk.Listbox(
-            inner,
-            height=5,
+            tv_row,
+            height=8,
             bg="#161b22",
             fg=fg,
             selectbackground=accent,
@@ -1291,8 +3784,24 @@ class App:
             highlightbackground="#30363d",
             font=("Segoe UI", 11),
         )
-        self.listbox.pack(fill=tk.BOTH, expand=True, pady=(4, 10))
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.on_tv_selected)
+        preview_box = ttk.Frame(tv_row)
+        preview_box.pack(side=tk.RIGHT, anchor="n", padx=(10, 0))
+        self._preview_blank = tk.PhotoImage(width=PREVIEW_WIDTH, height=PREVIEW_WIDTH * 9 // 16)
+        self.preview_label = tk.Label(
+            preview_box,
+            image=self._preview_blank,
+            bg="#161b22",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#30363d",
+            cursor="hand2",
+        )
+        self.preview_label.pack()
+        self.preview_label.bind("<Button-1>", lambda _e: self._preview_kick.set())
+        self.preview_var = tk.StringVar(value="Экран ТВ появится здесь")
+        ttk.Label(preview_box, textvariable=self.preview_var, style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
 
         row = ttk.Frame(inner)
         row.pack(fill=tk.X, pady=(0, 10))
@@ -1347,20 +3856,30 @@ class App:
         self.install_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             inner,
-            text="Поставить приложение на ТВ перед трансляцией",
+            text="Обновить приложение на ТВ, если версия другая",
             variable=self.install_var,
         ).pack(anchor="w")
-        ttk.Label(
+        self.autostart_var = tk.BooleanVar(value=bool(autostart_value()))
+        ttk.Checkbutton(
             inner,
-            text="Широкий монитор не растягивается: на ТВ будут чёрные полосы сверху и снизу.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(4, 0))
-
+            text="Запускать при старте компьютера (сразу в трей)",
+            variable=self.autostart_var,
+            command=self.apply_autostart,
+        ).pack(anchor="w")
+        self.awake_var = tk.BooleanVar(value=self.stay_awake)
+        ttk.Checkbutton(
+            inner,
+            text="Не давать компьютеру уходить в спящий режим",
+            variable=self.awake_var,
+            command=self.apply_stay_awake,
+        ).pack(anchor="w")
         btns = ttk.Frame(inner)
         btns.pack(fill=tk.X, pady=12)
-        self.start_btn = ttk.Button(btns, text="Подключить ТВ", command=self.toggle)
+        self.start_btn = ttk.Button(btns, text="Подключить ТВ", command=self.connect_tv)
         self.start_btn.pack(side=tk.LEFT)
-        ttk.Button(btns, text="Обновить список ТВ", command=self.refresh_label).pack(side=tk.LEFT, padx=8)
+        self.cast_btn = ttk.Button(btns, text="Трансляция", command=self.toggle_cast)
+        self.cast_btn.pack(side=tk.LEFT, padx=8)
+        ttk.Button(btns, text="Найти ТВ", command=self.find_tvs).pack(side=tk.LEFT, padx=8)
         self.push_btn = ttk.Button(btns, text="Скопировать файл на ТВ", command=self.pick_and_push)
         self.push_btn.pack(side=tk.LEFT, padx=8)
         ttk.Button(btns, text="Забыть ТВ", command=self.forget_selected).pack(side=tk.LEFT, padx=8)
@@ -1394,11 +3913,20 @@ class App:
 
         self.refresh_label()
         threading.Thread(target=self.discovery_loop, daemon=True).start()
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        threading.Thread(target=self._preview_loop, daemon=True).start()
+        self.tray.start()
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+        self.root.bind("<Unmap>", self._on_unmap)
         self.root.after(200, self._enable_file_drop)
         self.root.after(300, self.apply_share_dir)
         self.root.after(500, self.start_media_service)
         self.root.after(800, self.refresh_tv_space)
+        self.root.after(700, self.find_tvs)
+        args = sys.argv[1:]
+        quiet = "--tray" in args or (self.share_dir and "--start" not in args)
+        if quiet and "--show" not in args:
+            self.root.after(450, self.hide_to_tray)
+        self.refresh_autostart()
         self._tick_tv_space()
         self.ip_var.trace_add("write", lambda *_: self.schedule_tv_space())
         if self.ffmpeg:
@@ -1414,6 +3942,35 @@ class App:
             self.append("Запуск из одного файла ScreenCastTV.exe")
         if self.tvs:
             self.append("Сохранённые ТВ: " + ", ".join(sorted(self.tvs)))
+        if self.tray.ok:
+            self.append("Закрытие окна прячет программу в трей. Выход — правый клик по иконке ScreenCastTV.")
+        else:
+            self.append("Иконка в трее не создалась. Закрытие окна завершает программу.")
+
+    def _apply_window_icon(self) -> None:
+        size = 64
+        raw = paint_app_icon(size)
+        image = tk.PhotoImage(width=size, height=size)
+        hidden: list[tuple[int, int]] = []
+        for y in range(size):
+            row = []
+            for x in range(size):
+                offset = (y * size + x) * 4
+                blue, green, red, alpha = raw[offset:offset + 4]
+                if alpha < 24:
+                    row.append("#000000")
+                    hidden.append((x, y))
+                    continue
+                scale = 255 / alpha
+                row.append(f"#{min(255, int(red * scale)):02x}{min(255, int(green * scale)):02x}{min(255, int(blue * scale)):02x}")
+            image.put("{" + " ".join(row) + "}", to=(0, y))
+        for x, y in hidden:
+            image.tk.call(image.name, "transparency", "set", x, y, True)
+        self._window_icon = image
+        try:
+            self.root.iconphoto(True, image)
+        except tk.TclError:
+            pass
 
     def _fit_window(self) -> None:
         self.root.update_idletasks()
@@ -1455,13 +4012,28 @@ class App:
         settings = load_settings()
         self.last_ip = settings["last_ip"]
         self.share_dir = settings.get("share_dir") or ""
+        self.stay_awake = bool(settings.get("stay_awake"))
+        STAY_AWAKE.pin(self.stay_awake)
         for item in settings["tvs"]:
+            if not is_home_lan_ip(item["ip"]):
+                continue
             self.tvs[item["ip"]] = {
-                "name": item["name"],
+                "name": plain_tv_name(item["name"]) or "ТВ",
                 "port": item["port"],
                 "seen": 0.0,
                 "saved": True,
             }
+        if self.drop_virtual_tvs():
+            self._save_settings()
+
+    def drop_virtual_tvs(self) -> int:
+        gone = [ip for ip in self.tvs if not is_home_lan_ip(ip)]
+        for ip in gone:
+            self.tvs.pop(ip, None)
+            self._seen_online.discard(ip)
+        if self.last_ip and not is_home_lan_ip(self.last_ip):
+            self.last_ip = next(iter(self.tvs), "")
+        return len(gone)
 
     def _save_settings(self) -> None:
         tvs = [
@@ -1469,11 +4041,49 @@ class App:
             for ip, info in sorted(self.tvs.items())
             if info.get("saved")
         ]
-        write_settings(self.last_ip, tvs, self.share_dir)
+        write_settings(self.last_ip, tvs, self.share_dir, self.stay_awake)
+
+    def apply_autostart(self) -> None:
+        on = bool(self.autostart_var.get())
+        try:
+            set_autostart(on)
+        except OSError as exc:
+            self.autostart_var.set(not on)
+            self.append(f"Не вышло изменить автозапуск: {exc}")
+            return
+        self.append(
+            "Автозапуск включён — программа поднимется вместе с Windows."
+            if on
+            else "Автозапуск выключен."
+        )
+
+    def apply_stay_awake(self) -> None:
+        self.stay_awake = bool(self.awake_var.get())
+        STAY_AWAKE.pin(self.stay_awake)
+        self._save_settings()
+        self.append(
+            "Компьютер не будет засыпать, пока программа запущена."
+            if self.stay_awake
+            else "Сон компьютера снова разрешён (кроме моментов, когда ТВ читает файл)."
+        )
+
+    def refresh_autostart(self) -> None:
+        """Программу могли перенести — обновляем путь, чтобы автозапуск не бил в пустоту."""
+        current = autostart_value()
+        if not current:
+            return
+        wanted = autostart_command()
+        if current == wanted:
+            return
+        try:
+            set_autostart(True)
+        except OSError:
+            return
+        self.append("Автозапуск переписан на новый путь программы.")
 
     def remember_tv(self, ip: str, name: str | None = None, port: int | None = None) -> str | None:
         host = normalize_tv_ip(ip)
-        if not host:
+        if not host or not is_home_lan_ip(host):
             return None
         prev = self.tvs.get(host, {})
         self.tvs[host] = {
@@ -1481,6 +4091,7 @@ class App:
             "port": int(port or prev.get("port") or STREAM_PORT),
             "seen": float(prev.get("seen") or 0.0),
             "saved": True,
+            "adb": bool(prev.get("adb")),
         }
         self.last_ip = host
         self._save_settings()
@@ -1507,6 +4118,7 @@ class App:
             return
         name = self.tvs[ip]["name"]
         self.tvs.pop(ip, None)
+        self._seen_online.discard(ip)
         if self.last_ip == ip:
             self.last_ip = next(iter(self.tvs), "")
             self.ip_var.set(self.last_ip)
@@ -1521,6 +4133,8 @@ class App:
         ip = list_item_ip(self.listbox.get(self.listbox.curselection()[0]))
         if ip:
             self.ip_var.set(ip)
+            self._preview_ip = ip
+            self._preview_kick.set()
             self.refresh_tv_space()
 
     def schedule_tv_space(self) -> None:
@@ -1570,6 +4184,103 @@ class App:
 
         self.root.after(0, apply)
 
+    def find_tvs(self) -> None:
+        if self._finding:
+            return
+        self._finding = True
+        self.link_var.set("Ищу телевизор в сети…")
+        self.link_label.configure(style="LinkOff.TLabel")
+        self.media.announce_now()
+        self.append("Ищу ТВ: SSDP и порт отладки 5555…")
+        threading.Thread(target=self._find_tvs_worker, daemon=True).start()
+
+    def _find_tvs_worker(self) -> None:
+        faked = False
+        models: dict[str, str] = {}
+        try:
+            ssdp = ssdp_discover(2.0)
+            adb_ips, faked = scan_adb_hosts()
+            for ip in list(self.tvs):
+                if is_home_lan_ip(ip) and adb_alive(ip, 5555, 0.7):
+                    adb_ips.add(ip)
+            for ip in adb_ips:
+                model = tv_model_name(ip)
+                if model:
+                    models[ip] = model
+        except Exception as exc:
+            self.root.after(0, lambda: self.append(f"Поиск ТВ не удался: {exc}"))
+            ssdp, adb_ips = {}, set()
+        self.root.after(0, lambda: self._apply_scan(ssdp, adb_ips, faked, models))
+
+    def _apply_scan(
+        self,
+        ssdp: dict[str, str],
+        adb_ips: set[str],
+        faked: bool = False,
+        models: dict[str, str] | None = None,
+    ) -> None:
+        now = time.time()
+        models = models or {}
+        dropped = self.drop_virtual_tvs()
+        found_ips = {ip for ip in set(ssdp) | set(adb_ips) if is_home_lan_ip(ip)}
+        added = 0
+        if dropped:
+            self.append(f"Убрал левые адреса не из домашней сети: {dropped}")
+        if faked:
+            self.append(
+                "Сканирование подсети пропущено: антивирус или VPN отвечает за все адреса. "
+                "ТВ найдётся по маячку приложения — откройте его на телевизоре."
+            )
+        for ip in sorted(found_ips):
+            prev = self.tvs.get(ip, {})
+            name = (
+                models.get(ip)
+                or plain_tv_name(prev.get("name") or "")
+                or plain_tv_name(ssdp.get(ip) or "")
+                or "ТВ"
+            )
+            via = []
+            if ip in ssdp:
+                via.append("SSDP")
+            if ip in adb_ips:
+                via.append("ADB")
+            self.tvs[ip] = {
+                "name": name,
+                "port": int(prev.get("port") or STREAM_PORT),
+                "seen": now,
+                "saved": True,
+                "adb": ip in adb_ips,
+            }
+            self.last_ip = self.last_ip or ip
+            if not self.ip_var.get().strip():
+                self.ip_var.set(ip)
+            if ip not in self._seen_online:
+                self._seen_online.add(ip)
+                self.append(f"Нашёл ТВ: {name} ({ip}) — {', '.join(via) or 'сеть'}")
+                added += 1
+            elif via:
+                self.append(f"ТВ в сети: {name} ({ip}) — {', '.join(via)}")
+        if not found_ips:
+            already = [
+                ip
+                for ip, info in self.tvs.items()
+                if float(info.get("seen") or 0) and now - float(info["seen"]) <= 8
+            ]
+            if already:
+                self.append("Новых адресов нет — ТВ уже виден по маячку приложения.")
+            else:
+                self.append(
+                    "Никого не нашёл. Введите IP вручную или включите на ТВ "
+                    "«Отладка по сети» и нажмите «Найти ТВ» ещё раз."
+                )
+        elif added == 0 and found_ips:
+            pass
+        self._finding = False
+        self._save_settings()
+        self.refresh_label()
+        self.refresh_tv_space()
+        self._preview_kick.set()
+
     def refresh_label(self) -> None:
         now = time.time()
         expired = [
@@ -1579,6 +4290,7 @@ class App:
         ]
         for ip in expired:
             self.tvs.pop(ip, None)
+            self._seen_online.discard(ip)
         selected = None
         if self.listbox.curselection():
             selected = list_item_ip(self.listbox.get(self.listbox.curselection()[0]))
@@ -1587,10 +4299,19 @@ class App:
         self._syncing_list = True
         try:
             self.listbox.delete(0, tk.END)
+            show_offline = bool(self.show_offline_var.get())
             for ip, info in sorted(self.tvs.items()):
                 online = float(info.get("seen") or 0) and now - float(info["seen"]) <= 8
-                mark = "  ·  онлайн" if online else ""
-                self.listbox.insert(tk.END, f"{info['name']}  —  {ip}:{info['port']}{mark}")
+                if online:
+                    mark = "   ●  в сети"
+                    if info.get("adb"):
+                        mark += "  ·  ADB"
+                else:
+                    self._seen_online.discard(ip)
+                    if not show_offline:
+                        continue
+                    mark = "   ○  не в сети"
+                self.listbox.insert(tk.END, f"{info['name']}  —  {ip}{mark}")
             if selected:
                 for i, item in enumerate(self.listbox.get(0, tk.END)):
                     if list_item_ip(item) == selected:
@@ -1602,17 +4323,95 @@ class App:
             self._syncing_list = False
         if self.copying:
             return
-        online_count = sum(
-            1
-            for info in self.tvs.values()
+        self._update_link_status(now)
+
+    def _update_link_status(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        self._preview_ip = normalize_tv_ip(self.ip_var.get()) or self.last_ip or ""
+        if self._finding:
+            self.link_var.set("Ищу телевизор в сети…")
+            self.link_label.configure(style="LinkOff.TLabel")
+            if not self.running and not self.linked_ip:
+                self.status_var.set("Ищу телевизор в сети…")
+            self._sync_connect_button(now)
+            return
+        online = [
+            (ip, info)
+            for ip, info in self.tvs.items()
             if float(info.get("seen") or 0) and now - float(info["seen"]) <= 8
-        )
-        if online_count:
-            self.status_var.set(f"В сети: {online_count} из {len(self.tvs)}")
+        ]
+        if online:
+            chosen_ip = normalize_tv_ip(self.ip_var.get()) or self.last_ip
+            pick = next(((ip, info) for ip, info in online if ip == chosen_ip), online[0])
+            ip, info = pick
+            extra = "  ·  ADB открыт" if info.get("adb") else ""
+            self.link_var.set(f"ТВ подключён: {info['name']}   {ip}{extra}")
+            self.link_label.configure(style="Link.TLabel")
+            if not self.running and not self.linked_ip:
+                self.status_var.set(f"ТВ подключён: {info['name']} ({ip})")
         elif self.tvs:
-            self.status_var.set(f"Сохранены адреса: {len(self.tvs)}. Сейчас ТВ в сети не видно.")
-        elif not self.running:
-            self.status_var.set("ТВ не найден. Введите IP или откройте приложение на телевизоре.")
+            self.link_var.set("ТВ запомнен, но сейчас не в сети. Нажмите «Найти ТВ».")
+            self.link_label.configure(style="LinkOff.TLabel")
+            if not self.running and not self.linked_ip:
+                self.status_var.set(f"Запомнены адреса: {len(self.tvs)}. Сейчас ТВ не видно.")
+        elif not self.running and not self.linked_ip:
+            self.link_var.set("ТВ ещё не найден. Нажмите «Найти ТВ» или введите IP.")
+            self.link_label.configure(style="LinkOff.TLabel")
+            self.status_var.set("ТВ не найден. Нажмите «Найти ТВ» или введите IP.")
+        self._sync_connect_button(now)
+
+    def _tv_online(self, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        return any(
+            float(info.get("seen") or 0) and now - float(info["seen"]) <= 8
+            for info in self.tvs.values()
+        )
+
+    def _sync_connect_button(self, now: float | None = None) -> None:
+        if self._connecting:
+            self.start_btn.configure(text="Подключаю…", state=tk.DISABLED)
+        else:
+            self.start_btn.configure(text="Подключить ТВ", state=tk.NORMAL)
+        if self.running:
+            self.cast_btn.configure(text="Остановить трансляцию", state=tk.NORMAL)
+        elif self._starting:
+            self.cast_btn.configure(text="Запускаю…", state=tk.DISABLED)
+        else:
+            self.cast_btn.configure(text="Трансляция", state=tk.NORMAL)
+
+    def _preview_loop(self) -> None:
+        """Раз в несколько секунд тянет кадр с ТВ; спит, пока окно спрятано в трей."""
+        while True:
+            delay = PREVIEW_RETRY_S
+            try:
+                ip = self._preview_ip
+                if ip and not self._in_tray:
+                    png = capture_tv_screen(ip)
+                    self.root.after(0, self._show_preview, ip, png)
+                    if png is not None:
+                        delay = PREVIEW_EVERY_S
+            except Exception:
+                pass
+            self._preview_kick.wait(delay)
+            self._preview_kick.clear()
+
+    def _show_preview(self, ip: str, png: bytes | None) -> None:
+        if png is None:
+            if self._preview_image is None:
+                self.preview_var.set(f"Нет связи с {ip}: ТВ выключен или выключена отладка по сети")
+            else:
+                self.preview_var.set(f"ТВ {ip} не отвечает — кадр старый")
+            return
+        try:
+            frame = tk.PhotoImage(data=png)
+        except tk.TclError:
+            self.preview_var.set("Кадр с ТВ не прочитался")
+            return
+        factor = max(1, round(frame.width() / PREVIEW_WIDTH))
+        small = frame.subsample(factor, factor) if factor > 1 else frame
+        self._preview_image = small
+        self.preview_label.configure(image=small)
+        self.preview_var.set(f"Экран ТВ {ip} · {time.strftime('%H:%M:%S')}")
 
     def discovery_loop(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1629,7 +4428,7 @@ class App:
                 if len(parts) < 4:
                     continue
                 ip = normalize_tv_ip(parts[1].strip() or addr[0])
-                if not ip:
+                if not ip or not is_home_lan_ip(ip):
                     continue
                 port = int(parts[2])
                 name = parts[3].strip() or "Android TV"
@@ -1644,7 +4443,11 @@ class App:
                     "port": port,
                     "seen": time.time(),
                     "saved": True,
+                    "adb": bool(prev.get("adb")),
                 }
+                if ip not in self._seen_online:
+                    self._seen_online.add(ip)
+                    self.root.after(0, lambda n=name, h=ip: self.append(f"ТВ в сети: {n} ({h})"))
                 if not self.ip_var.get().strip():
                     self.root.after(0, lambda v=ip: self.ip_var.set(v))
                 if changed:
@@ -1689,6 +4492,8 @@ class App:
         return hosts
 
     def start_media_service(self) -> None:
+        if self.tv_proxy.start() is None:
+            self.append(f"Порт {PROXY_PORT} занят — RuTracker на ТВ пойдёт напрямую, без VPN компьютера.")
         if self.media.start() is None:
             self.append(f"Порт {MEDIA_PORT} занят — просмотр по сети не заработает.")
             return
@@ -1725,6 +4530,15 @@ class App:
         audio = count - videos
         self.share_var.set(f"{folder}  ·  видео: {videos}  ·  аудио: {audio}")
         self.append(f"Смотреть по сети можно: {folder} (видео: {videos}, аудио: {audio})")
+
+    def _on_library_change(self, count: int) -> None:
+        folder = Path(self.share_dir) if self.share_dir else None
+        if folder is None:
+            return
+        videos = sum(1 for item in self.library.listing() if item["kind"] == "video")
+        audio = max(0, count - videos)
+        self.share_var.set(f"{folder}  ·  видео: {videos}  ·  аудио: {audio}")
+        self.append(f"Папка с фильмами обновилась (видео: {videos})")
 
     def pick_and_open_on_tv(self) -> None:
         path = filedialog.askopenfilename(title="Что показать на телевизоре")
@@ -1909,33 +4723,107 @@ class App:
 
             self.root.after(0, done)
 
-    def toggle(self) -> None:
+    def connect_tv(self) -> None:
+        if self._connecting:
+            return
+        self._connecting = True
+        self.start_btn.configure(text="Подключаю…", state=tk.DISABLED)
+        threading.Thread(target=self._connect_tv, daemon=True).start()
+
+    def _connect_tv(self) -> None:
+        ip = self.use_selected_ip()
+        if not ip:
+            self._connecting = False
+            self.root.after(0, self._sync_connect_button)
+            self.root.after(0, lambda: messagebox.showwarning(
+                "Нет ТВ",
+                "Откройте приложение на телевизоре или введите IP с экрана ТВ.",
+            ))
+            return
+        try:
+            if self.install_var.get():
+                try:
+                    installed = self._install_if_needed(ip)
+                except Exception as e:
+                    installed = False
+                    self.append(f"Установка: {e}")
+                if not installed:
+                    self.append("Установка не вышла. Соединение всё равно отмечаю.")
+            self.linked_ip = ip
+            self.append(f"Соединение с {ip}")
+            self.root.after(0, lambda: self.status_var.set(f"Соединение с {ip}"))
+        finally:
+            self._connecting = False
+            self.root.after(0, self._sync_connect_button)
+
+    def toggle_cast(self) -> None:
         if self.running:
             self.stop_stream()
+            return
+        if self._starting:
+            return
+        self._starting = True
+        self.cast_btn.configure(text="Запускаю…", state=tk.DISABLED)
+        threading.Thread(target=self.start_stream, daemon=True).start()
+
+    def toggle(self) -> None:
+        self.toggle_cast()
+
+    def _install_if_needed(self, ip: str) -> bool:
+        apk = find_apk()
+        local = apk_version_code(apk) if apk is not None else None
+        ready = adb_ready(ip) or ensure_tv_adb(ip, self.append)
+        remote = tv_version_code(*ready) if ready is not None else None
+        if local is not None and remote == local:
+            self.append(f"На ТВ уже версия {local} — установку пропускаю.")
+            if ready is not None:
+                try:
+                    grant_tv_permissions(*ready, self.append)
+                except Exception as e:
+                    self.append(f"Права на ТВ: {e}")
+            return True
+        if local is not None and remote is not None:
+            self.append(f"На ТВ версия {remote}, ставим {local}.")
+        elif local is not None:
+            self.append(f"На ТВ приложения нет — ставим версию {local}.")
         else:
-            threading.Thread(target=self.start_stream, daemon=True).start()
+            self.append("Версию APK прочитать не удалось — ставлю приложение.")
+        self.root.after(0, lambda: self.status_var.set(f"Ставлю приложение на {ip}…"))
+        return install_app_on_tv(ip, self.append)
 
     def start_stream(self) -> None:
         ip = self.use_selected_ip()
         if not ip:
+            self._starting = False
+            self.root.after(0, self._sync_connect_button)
             self.root.after(0, lambda: messagebox.showwarning(
                 "Нет ТВ",
                 "Откройте приложение на телевизоре или введите IP с экрана ТВ.",
             ))
             return
         self.running = True
-        self.root.after(0, lambda: self.start_btn.configure(text="Остановить"))
-        self.root.after(0, lambda: self.status_var.set(f"Подключаюсь к {ip}…"))
+        self.linked_ip = ip
+        self.root.after(0, self._sync_connect_button)
+        self.root.after(0, lambda: self.status_var.set(f"Соединение с {ip}"))
         try:
             if self.install_var.get():
-                self.root.after(0, lambda: self.status_var.set(f"Ставлю приложение на {ip}…"))
                 try:
-                    installed = install_app_on_tv(ip, self.append)
+                    installed = self._install_if_needed(ip)
                 except Exception as e:
                     installed = False
                     self.append(f"Установка: {e}")
                 if not installed:
                     self.append("Установка не вышла — пробую транслировать, если приложение уже есть.")
+            if not tcp_open(ip, STREAM_PORT, 0.4):
+                self.append("ТВ в сети, но не ждёт экран. Включаю приём трансляции…")
+                if not start_cast_on_tv(ip, self.append):
+                    self.append("На ТВ не открылся приём. Нажмите «Начать трансляцию» на телевизоре.")
+                    self.root.after(0, lambda: messagebox.showwarning(
+                        "Трансляция",
+                        "Телевизор найден, но не ждёт экран компьютера.\n"
+                        "На ТВ откройте приложение и нажмите «Начать трансляцию».",
+                    ))
+                    return
             if self.ffmpeg is None:
                 self.ffmpeg = download_ffmpeg(self.append)
             ffmpeg = self.ffmpeg
@@ -1950,7 +4838,9 @@ class App:
                 except Exception as e:
                     self.append(f"Звук недоступен ({e}) — только картинка.")
                     with_audio = False
-            encoders = working_encoders(ffmpeg)
+            if not self._encoders:
+                self._encoders = working_encoders(ffmpeg)
+            encoders = self._encoders
             self.append("Рабочие кодеки: " + ", ".join(encoders))
             attempts: list[tuple[str, bool]] = [(enc, with_audio) for enc in encoders]
             if with_audio:
@@ -1987,7 +4877,7 @@ class App:
                     started = True
                     if not audio_on:
                         self.append("Внимание: звук не удалось включить, только картинка.")
-                    self.root.after(0, lambda: self.status_var.set(f"Трансляция на {ip}"))
+                    self.root.after(0, lambda: self.status_var.set(f"Соединение с {ip}"))
                     proc.wait()
                     if self.running:
                         self.append("FFmpeg завершился, останавливаю.")
@@ -2006,9 +4896,11 @@ class App:
             self.root.after(0, lambda: messagebox.showerror("Ошибка", str(e)))
         finally:
             self.running = False
+            self._starting = False
             self.process = None
-            self.root.after(0, lambda: self.start_btn.configure(text="Подключить ТВ"))
-            self.root.after(0, lambda: self.status_var.set("Трансляция остановлена"))
+            self.append("Трансляция остановлена")
+            self.root.after(0, self._sync_connect_button)
+            self.root.after(0, self._restore_link_status)
 
     def pump_stderr(self, proc: subprocess.Popen) -> None:
         if proc.stderr is None:
@@ -2020,33 +4912,69 @@ class App:
 
     def stop_stream(self) -> None:
         self.running = False
+        self._starting = False
         self.audio_stop.set()
         proc = self.process
+        self.process = None
         if proc and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        self.start_btn.configure(text="Подключить ТВ")
-        self.status_var.set("Трансляция остановлена")
+            threading.Thread(target=self._kill_process, args=(proc,), daemon=True).start()
+        self._sync_connect_button()
+        self.append("Трансляция остановлена")
+        self._restore_link_status()
 
-    def on_close(self) -> None:
+    def _restore_link_status(self) -> None:
+        if self.linked_ip:
+            self.status_var.set(f"Соединение с {self.linked_ip}")
+        else:
+            self.status_var.set("Трансляция остановлена")
+
+    def _kill_process(self, proc: subprocess.Popen) -> None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def hide_to_tray(self) -> None:
+        self.remember_tv(self.ip_var.get() or self.last_ip)
+        if not self.tray.ok:
+            self.quit_app()
+            return
+        self._in_tray = True
+        self.root.withdraw()
+
+    def show_from_tray(self) -> None:
+        self._in_tray = False
+        self._preview_kick.set()
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _on_unmap(self, event) -> None:
+        if event.widget is self.root and self.root.state() == "iconic":
+            self.hide_to_tray()
+
+    def quit_app(self) -> None:
         self.remember_tv(self.ip_var.get() or self.last_ip)
         self.stop_stream()
         self.media.stop()
+        self.tray.stop()
         self.root.destroy()
+
+    def on_close(self) -> None:
+        self.hide_to_tray()
 
 
 def main() -> None:
-    import sys
-
     try:
-        import ctypes
-
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    if activate_existing_instance():
+        return
     root = create_root()
     app = App(root)
     args = sys.argv[1:]

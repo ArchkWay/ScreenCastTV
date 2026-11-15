@@ -68,20 +68,43 @@
             android:visibility="gone" />
     </FrameLayout>
 
-    <Button
-        android:id="@+id/deleteAllButton"
+    <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
-        android:background="@drawable/tv_button_danger"
-        android:focusable="true"
-        android:focusableInTouchMode="true"
-        android:paddingStart="28dp"
-        android:paddingTop="14dp"
-        android:paddingEnd="28dp"
-        android:paddingBottom="14dp"
-        android:text="@string/files_delete_all"
-        android:textAllCaps="false"
-        android:textColor="@color/text"
-        android:textSize="18sp" />
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/searchButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/tv_button"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:paddingStart="28dp"
+            android:paddingTop="14dp"
+            android:paddingEnd="28dp"
+            android:paddingBottom="14dp"
+            android:text="@string/search_button"
+            android:textAllCaps="false"
+            android:textColor="@color/text"
+            android:textSize="18sp" />
+
+        <Button
+            android:id="@+id/deleteAllButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="14dp"
+            android:background="@drawable/tv_button_danger"
+            android:focusable="true"
+            android:focusableInTouchMode="true"
+            android:paddingStart="28dp"
+            android:paddingTop="14dp"
+            android:paddingEnd="28dp"
+            android:paddingBottom="14dp"
+            android:text="@string/files_delete_all"
+            android:textAllCaps="false"
+            android:textColor="@color/text"
+            android:textSize="18sp" />
+    </LinearLayout>
 </LinearLayout>

@@ -2,6 +2,7 @@ package com.screencast.tv
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.KeyEvent
@@ -64,8 +65,10 @@ class MainActivity : Activity() {
 
         val ips = NetworkUtil.allIpv4()
         ipText.text = if (ips.isEmpty()) getString(R.string.ip_unknown) else ips.joinToString("   ")
+        findViewById<TextView>(R.id.versionText).text = getString(R.string.version_label, appVersionCode().toString())
         showHome()
         showSpace()
+        startBeacon()
         handleRequest(intent)
     }
 
@@ -106,6 +109,11 @@ class MainActivity : Activity() {
         if (request.getBooleanExtra(EXTRA_OPEN_PC, false)) {
             request.removeExtra(EXTRA_OPEN_PC)
             startActivity(Intent(this, PcFilesActivity::class.java))
+            return
+        }
+        if (request.getBooleanExtra(EXTRA_START_CAST, false)) {
+            request.removeExtra(EXTRA_START_CAST)
+            startListening()
         }
     }
 
@@ -121,6 +129,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         stopListening()
+        stopBeacon()
         super.onDestroy()
     }
 
@@ -132,10 +141,20 @@ class MainActivity : Activity() {
         return super.onKeyDown(keyCode, event)
     }
 
+    private fun startBeacon() {
+        if (beacon != null) return
+        beacon = DiscoveryBeacon(this, CastPorts.STREAM).also { it.start() }
+    }
+
+    private fun stopBeacon() {
+        beacon?.stop()
+        beacon = null
+    }
+
     private fun startListening() {
         if (listening) return
         listening = true
-        beacon = DiscoveryBeacon(this, CastPorts.STREAM).also { it.start() }
+        startBeacon()
         server = StreamServer(
             port = CastPorts.STREAM,
             onClient = { socket -> runOnUiThread { play(socket) } },
@@ -147,8 +166,6 @@ class MainActivity : Activity() {
     private fun stopListening() {
         listening = false
         streaming = false
-        beacon?.stop()
-        beacon = null
         server?.stop()
         server = null
         releasePlayer()
@@ -289,6 +306,16 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
+    private fun appVersionCode(): Long {
+        val info = packageManager.getPackageInfo(packageName, 0)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun getColorCompat(id: Int): Int =
         if (android.os.Build.VERSION.SDK_INT >= 23) getColor(id) else resources.getColor(id)
 
@@ -300,5 +327,6 @@ class MainActivity : Activity() {
         private const val EXTRA_PC_PORT = "sc_pc_port"
         private const val EXTRA_PC_NAME = "sc_pc_name"
         private const val EXTRA_OPEN_PC = "sc_open_pc"
+        private const val EXTRA_START_CAST = "sc_start_cast"
     }
 }

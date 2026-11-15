@@ -10,6 +10,7 @@ data class PcFile(
     val name: String,
     val sizeBytes: Long,
     val kind: FilesCatalog.Kind,
+    val dir: String = "",
 )
 
 data class PcListing(
@@ -34,9 +35,14 @@ object PcLibrary {
                 name = name,
                 sizeBytes = item.optLong("size", -1L),
                 kind = kindOf(item.optString("kind"), name),
+                dir = normalizeDir(item.optString("dir")),
             )
         }
         return PcListing(root.optString("name").ifEmpty { pc.name }, files)
+    }
+
+    fun normalizeDir(dir: String): String {
+        return dir.trim().replace('\\', '/').trim('/').replace(Regex("/+"), "/")
     }
 
     private fun kindOf(raw: String, name: String): FilesCatalog.Kind {
