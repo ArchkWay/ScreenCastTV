@@ -24,6 +24,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import java.io.InputStream
 import java.net.Socket
 
 class MainActivity : Activity() {
@@ -60,6 +61,9 @@ class MainActivity : Activity() {
         }
         findViewById<Button>(R.id.pcFilesButton).setOnClickListener {
             startActivity(Intent(this@MainActivity, PcFilesActivity::class.java))
+        }
+        findViewById<Button>(R.id.browserButton).setOnClickListener {
+            startActivity(Intent(this@MainActivity, BrowserActivity::class.java))
         }
         streamButton.post { streamButton.requestFocus() }
 
@@ -157,7 +161,7 @@ class MainActivity : Activity() {
         startBeacon()
         server = StreamServer(
             port = CastPorts.STREAM,
-            onClient = { socket -> runOnUiThread { play(socket) } },
+            onClient = { socket, input -> runOnUiThread { play(socket, input) } },
             onError = { message -> runOnUiThread { showError(message) } },
         ).also { it.start() }
         showWaiting()
@@ -189,8 +193,10 @@ class MainActivity : Activity() {
         streamButton.setText(R.string.stop_cast)
     }
 
-    private fun play(socket: Socket) {
-        releasePlayer()
+    private fun play(socket: Socket, input: InputStream) {
+        val previous = player
+        player = null
+        previous?.release()
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(500, 2500, 400, 500)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -198,6 +204,7 @@ class MainActivity : Activity() {
         val exo = ExoPlayer.Builder(this)
             .setLoadControl(loadControl)
             .build()
+        player = exo
         exo.setVideoSurfaceView(surface)
         exo.setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
         exo.volume = 1f
@@ -210,13 +217,20 @@ class MainActivity : Activity() {
         )
         exo.playWhenReady = true
         exo.addListener(object : Player.Listener {
+            private fun active() = player === exo
+            private var ready = false
+
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (!active()) return
                 applyAspect(videoSize.width, videoSize.height, videoSize.pixelWidthHeightRatio)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!active()) return
                 if (playbackState == Player.STATE_READY) {
+                    ready = true
                     streaming = true
+                    exo.volume = 1f
                     statusText.setTextColor(getColorCompat(R.color.ok))
                     statusText.text = getString(R.string.status_connected)
                     showOverlay(false)
@@ -227,18 +241,23 @@ class MainActivity : Activity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (!active()) return
                 releasePlayer()
+                if (!ready && listening) {
+                    showWaiting()
+                    return
+                }
                 showError(error.localizedMessage ?: error.errorCodeName)
             }
         })
-        val factory = DataSource.Factory { LiveSocketDataSource(socket) }
+        val factory = DataSource.Factory { LiveSocketDataSource(socket, input) }
         val mediaItem = MediaItem.Builder()
             .setUri("screencast://live")
             .setMimeType(MimeTypes.VIDEO_MP2T)
             .build()
         exo.setMediaSource(ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItem))
         exo.prepare()
-        player = exo
+        if (player !== exo) return
         streaming = true
         statusText.text = getString(R.string.status_connected)
         showOverlay(false)

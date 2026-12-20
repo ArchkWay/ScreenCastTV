@@ -72,5 +72,12 @@
             android:name=".RuTrackerActivity"
             android:exported="false"
             android:screenOrientation="sensorLandscape" />
+
+        <activity
+            android:name=".BrowserActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustPan" />
     </application>
 </manifest>

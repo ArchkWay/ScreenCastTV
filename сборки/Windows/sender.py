@@ -32,7 +32,7 @@ STREAM_PORT = 4789
 DISCOVERY_PORT = 4791
 AUDIO_UDP_PORT = 4792
 MEDIA_PORT = 4793
-APP_VERSION = 31
+APP_VERSION = 34
 MAGIC = "SC01"
 MAGIC_PC = "SCPC"
 CREATE_NO_WINDOW = 0x08000000
@@ -3470,7 +3470,8 @@ def letterbox_filter(width: int, height: int) -> str:
     return (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
         f"force_divisible_by=2:flags=fast_bilinear,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,"
+        f"setpts=PTS-STARTPTS"
     )
 
 
@@ -3496,14 +3497,18 @@ def find_loopback():
 def pump_loopback(stop: threading.Event, log) -> None:
     import numpy as np
 
+    # COM на этом потоке инициализирует сам soundcard при импорте.
+    # Повторный CoInitializeEx даёт S_FALSE, и библиотека из-за этого
+    # бросает ошибку — захват звука падает, а ffmpeg так и ждёт пакеты.
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dest = ("127.0.0.1", AUDIO_UDP_PORT)
     try:
         speaker, mic = find_loopback()
         log(f"Звук: loopback «{speaker.name}» → udp {AUDIO_UDP_PORT}")
-        with mic.recorder(samplerate=48000, channels=2, blocksize=1024) as rec:
+        # 480 кадров = 1920 байт, меньше лимита UDP, без обрезки пакетов.
+        with mic.recorder(samplerate=48000, channels=2, blocksize=480) as rec:
             while not stop.is_set():
-                frames = rec.record(numframes=1024)
+                frames = rec.record(numframes=480)
                 pcm = (np.clip(frames, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
                 try:
                     sock.sendto(pcm, dest)
@@ -3606,11 +3611,10 @@ def build_cmd(
     if with_audio:
         cmd += [
             "-thread_queue_size", queue,
-            "-use_wallclock_as_timestamps", "1",
             "-f", "s16le",
             "-ar", "48000",
             "-ac", "2",
-            "-i", f"udp://127.0.0.1:{AUDIO_UDP_PORT}?listen=1&overrun_nonfatal=1&fifo_size=5000000",
+            "-i", f"udp://127.0.0.1:{AUDIO_UDP_PORT}?listen=1&overrun_nonfatal=1&fifo_size=32768&pkt_size=65536",
         ]
     cmd += [
         "-vf", letterbox_filter(width, height),
@@ -3621,7 +3625,8 @@ def build_cmd(
             "-map", "0:v:0",
             "-map", "1:a:0",
             "-c:a", "aac",
-            "-b:a", "192k",
+            "-profile:a", "aac_low",
+            "-b:a", "160k",
             "-ac", "2",
             "-ar", "48000",
             "-af", "aresample=async=1:first_pts=0",
@@ -3633,6 +3638,7 @@ def build_cmd(
         "-muxdelay", "0",
         "-muxpreload", "0",
         "-flush_packets", "1",
+        "-mpegts_flags", "+resend_headers",
         f"tcp://{ip}:{STREAM_PORT}?tcp_nodelay=1",
     ]
     return cmd
@@ -3647,6 +3653,8 @@ class App:
         self.root.resizable(True, True)
         self.process: subprocess.Popen | None = None
         self.audio_stop = threading.Event()
+        self._ff_log: list[str] = []
+        self._ff_lock = threading.Lock()
         self.running = False
         self.copying = False
         self._tv_free: int | None = None
@@ -3923,8 +3931,9 @@ class App:
         self.root.after(800, self.refresh_tv_space)
         self.root.after(700, self.find_tvs)
         args = sys.argv[1:]
-        quiet = "--tray" in args or (self.share_dir and "--start" not in args)
-        if quiet and "--show" not in args:
+        # В трей только по явному --tray (автозапуск). Обычный запуск оставляет
+        # окно на экране: галка звука и остальные настройки должны быть видны.
+        if "--tray" in args and "--show" not in args:
             self.root.after(450, self.hide_to_tray)
         self.refresh_autostart()
         self._tick_tv_space()
@@ -4846,12 +4855,15 @@ class App:
             if with_audio:
                 attempts += [(encoders[0], False)]
             started = False
-            for encoder, audio_on in attempts:
-                if not self.running:
-                    return
+            pending = list(attempts)
+            resets = 0
+            while pending and self.running:
+                encoder, audio_on = pending.pop(0)
                 cmd = build_cmd(ffmpeg, ip, width, height, fps, bitrate, encoder, audio_on)
                 label = encoder + (" + звук" if audio_on else " без звука")
                 self.append("Запуск: " + label)
+                with self._ff_lock:
+                    self._ff_log = []
                 self.audio_stop.clear()
                 proc = subprocess.Popen(
                     cmd,
@@ -4884,6 +4896,11 @@ class App:
                     break
                 self.audio_stop.set()
                 time.sleep(0.3)
+                if audio_on and resets < 2 and self._ffmpeg_output_reset():
+                    resets += 1
+                    pending.insert(0, (encoder, audio_on))
+                    self.append("ТВ оборвал соединение, ещё раз пробую со звуком…")
+                    continue
                 self.append(f"{label} не запустился, пробую другой вариант…")
             if not started and self.running:
                 self.append("Не удалось начать трансляцию. Проверьте, что приложение на ТВ открыто.")
@@ -4902,13 +4919,29 @@ class App:
             self.root.after(0, self._sync_connect_button)
             self.root.after(0, self._restore_link_status)
 
+    def _ffmpeg_output_reset(self) -> bool:
+        with self._ff_lock:
+            text = "\n".join(self._ff_log).lower()
+        return any(part in text for part in (
+            "connection reset",
+            "broken pipe",
+            "error writing",
+            "connection refused",
+            "error muxing a packet",
+        ))
+
     def pump_stderr(self, proc: subprocess.Popen) -> None:
         if proc.stderr is None:
             return
         for raw in proc.stderr:
             line = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else str(raw).strip()
-            if line:
-                self.append(line)
+            if not line:
+                continue
+            with self._ff_lock:
+                self._ff_log.append(line)
+                if len(self._ff_log) > 30:
+                    del self._ff_log[:-30]
+            self.append(line)
 
     def stop_stream(self) -> None:
         self.running = False

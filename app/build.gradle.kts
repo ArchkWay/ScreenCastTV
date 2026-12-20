@@ -13,8 +13,8 @@ android {
         applicationId = "com.screencast.tv"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 31
-        versionName = "2.0"
+        versionCode = 34
+        versionName = "2.1"
     }
 
     buildTypes {
@@ -46,4 +46,5 @@ dependencies {
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.ui)
     implementation(libs.androidx.webkit)
+    implementation(libs.zxing.core)
 }

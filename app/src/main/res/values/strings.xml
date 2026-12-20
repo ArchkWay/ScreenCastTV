@@ -4,7 +4,18 @@
     <string name="version_label">версия %1$s</string>
     <string name="title">Трансляция экрана компьютера</string>
     <string name="hint">Откройте ScreenCast на компьютере\nв той же Wi‑Fi сети</string>
-    <string name="hint_home">Трансляция экрана, фильмы с компьютера по сети или уже скопированные файлы</string>
+    <string name="hint_home">Трансляция экрана, фильмы с компьютера, файлы на телевизоре или браузер</string>
+    <string name="browser_button">Браузер</string>
+    <string name="browser_default_url" translatable="false">https://w.tv/maddyson</string>
+    <string name="browser_hint_remote">Крестовина — курсор    OK — клик    удержать OK — вставить ссылку    Назад — назад</string>
+    <string name="browser_link_title">Вставьте ссылку</string>
+    <string name="browser_link_scan">Наведите камеру телефона. На странице будет поле «Вставьте ссылку».</string>
+    <string name="browser_link_offline">Нет сети. Подключите телевизор и откройте это окно ещё раз.</string>
+    <string name="browser_link_port">Не удалось открыть страницу для телефона. Перезапустите приложение.</string>
+    <string name="browser_link_telegram_on">Telegram: %1$s. Пришлите туда ссылку.</string>
+    <string name="browser_link_telegram_wait">Telegram: @%1$s. Напишите боту в личный чат, чтобы привязать его.</string>
+    <string name="browser_link_telegram_off">Токен бота один раз вставляется на странице телефона. Дальше приложение подключается само.</string>
+    <string name="browser_error_load">Не удалось открыть страницу\nOK — повторить</string>
     <string name="start_cast">Начать трансляцию</string>
     <string name="stop_cast">Остановить</string>
     <string name="status_waiting">Ожидание компьютера…</string>
